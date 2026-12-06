@@ -14,7 +14,7 @@ A local Python tool for staging purchase invoices, payment evidence, and bank st
 | Bank statement CSV or XLSX | Date, Debit, and Credit headers, with optional Description, Reference, and Balance columns | Candidate transactions with sheet or CSV row numbers |
 | Unrecognized input | Unsupported title, schema, or layout | Review flag when the format is supported, with successful documents in the same batch retained |
 
-Use one logical document per file. A multi-page PDF or TIFF can contain one logical document. For bank CSV and XLSX, put Currency, Opening Balance, and Closing Balance in two-cell rows. Use a separate file for each account statement. Text dates accept ISO format or day-first dates with a four-digit year. Excel date cells are accepted directly. Monetary strings follow the selected number format and are serialized as decimal strings in JSON.
+Use one logical document per file. A multi-page PDF or TIFF can contain one logical document. For bank CSV and XLSX, put Currency, Opening Balance, and Closing Balance in two-cell rows. Vietnamese reconciliation workbooks can supply separate transaction and period-summary sheets using named deposit, withdrawal, date, and reference columns. The intake checks each period's balances, row count, and movement totals. Use a separate file for each account statement. Text dates accept ISO format or day-first dates with a four-digit year. Excel date cells are accepted directly. Monetary strings follow the selected number format and are serialized as decimal strings in JSON.
 
 ## Run locally
 

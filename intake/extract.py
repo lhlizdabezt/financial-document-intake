@@ -390,12 +390,56 @@ def bank_document(pages, number_format, default_currency):
     return fields, evidence, issues
 
 
+# Labels used by Vietnamese reconciliation workbooks that list net withdrawals
+# separately from printed debits, fees, interest, and tax.
+LEGACY_TRANSACTION_COLUMNS = {
+    "chung tu ngay, thang": "date",
+    "ngay, gio tren sao ke": "date",
+    "chung tu so hieu / ma gd": "reference",
+    "dien giai (tom tat)": "description",
+    "thu (gui vao)": "credit",
+    "chi (rut ra)": "debit",
+    "so du in tren sao ke": "balance",
+}
+PERIOD_COLUMNS = {
+    "tu ngay": "start_date",
+    "den ngay": "end_date",
+    "so dong": "row_count",
+    "so du dau ky": "opening_balance",
+    "so du doi chieu": "closing_balance",
+    "thu (gui vao)": "total_credit",
+    "chi (rut ra)": "total_debit",
+}
+
+
+def normalized_header(row):
+    return [" ".join(fold(str(value)).split()) if value is not None else "" for value in row]
+
+
+def legacy_transactions(header):
+    candidate = [LEGACY_TRANSACTION_COLUMNS.get(value) for value in header]
+    return candidate if {"date", "debit", "credit"} <= set(candidate) else None
+
+
+def period_summary(row, source, number_format):
+    def convert_date(value):
+        return value.isoformat()[:10] if isinstance(value, date) else parse_date(str(value))
+
+    start, end = convert_date(row["start_date"]), convert_date(row["end_date"])
+    if not start or not end:
+        return None
+    fields = {name: parse_amount(row.get(name), number_format)
+              for name in ("row_count", "opening_balance", "closing_balance",
+                           "total_credit", "total_debit")}
+    return {"start_date": start, "end_date": end, **fields, "evidence": source}
+
+
 def table_statement(tables, number_format, default_currency):
-    fields = {"currency": default_currency, "transactions": []}
+    fields = {"currency": default_currency, "transactions": [], "periods": []}
     issues = []
     sheets_with_transactions = set()
     for sheet, rows in tables:
-        columns = None
+        columns, period_columns = None, None
         for index, row in enumerate(rows, 1):
             if not any(cell is not None and str(cell).strip() for cell in row):
                 continue
@@ -415,7 +459,22 @@ def table_statement(tables, number_format, default_currency):
                         fields[field] = value
                     break
             else:
-                candidate = [bank_column(cell) for cell in row]
+                header = normalized_header(row)
+                periods = [PERIOD_COLUMNS.get(value) for value in header]
+                if set(PERIOD_COLUMNS.values()) <= set(periods):
+                    period_columns = periods
+                    columns = None
+                    continue
+                if period_columns is not None:
+                    values = {column: cell for column, cell in zip(period_columns, row) if column}
+                    if "start_date" in values and "end_date" in values:
+                        source = {"sheet": sheet, "row": index}
+                        if period := period_summary(values, source, number_format):
+                            fields["periods"].append(period)
+                        elif any(isinstance(values[label], date) for label in ("start_date", "end_date")):
+                            issues.append(f"Incomplete reconciliation period at {sheet}, row {index}")
+                    continue
+                candidate = legacy_transactions(header) or [bank_column(cell) for cell in row]
                 named = [value for value in candidate if value]
                 if {"date", "debit", "credit"} <= set(named) and len(set(named)) == len(named):
                     columns = candidate
@@ -429,7 +488,11 @@ def table_statement(tables, number_format, default_currency):
                         issues.append(f"Unrecognized transaction at {sheet}, row {index}")
     if len(sheets_with_transactions) > 1:
         issues.append("Multiple sheets contain transactions. Review each statement in a separate workbook.")
-    issues.extend(bank_checks(fields))
+    periods = fields["periods"]
+    if periods:
+        issues.extend(period_checks(fields))
+    else:
+        issues.extend(bank_checks(fields))
     return fields, {}, issues
 
 
@@ -460,4 +523,31 @@ def bank_checks(fields):
                 issues.append(f"Transaction {number} does not reconcile to its running balance")
     if rolling is not None and fields.get("closing_balance") not in (None, rolling):
         issues.append("Opening balance plus credits minus debits differs from closing balance")
+    return issues
+
+
+def period_checks(fields):
+    issues = []
+    require(fields, ("currency",), issues)
+    rows, periods = fields["transactions"], fields["periods"]
+    previous_end = ""
+    covered = set()
+    for number, period in enumerate(sorted(periods, key=lambda item: item["start_date"]), 1):
+        start, end = period["start_date"], period["end_date"]
+        if end < start or start <= previous_end:
+            issues.append(f"Period {number} has a reversed or overlapping date range")
+        previous_end = max(previous_end, end)
+        matched = [index for index, row in enumerate(rows) if start <= row["date"] <= end]
+        covered.update(matched)
+        transactions = [rows[index] for index in matched]
+        errors = bank_checks({**period, "currency": fields.get("currency"), "transactions": transactions})
+        issues.extend(f"Period {number}: {error}" for error in errors)
+        if period["row_count"] != len(transactions):
+            issues.append(f"Period {number} row count differs from the reconciliation sheet")
+        for field in ("debit", "credit"):
+            amounts = [row[field] for row in transactions]
+            if None in amounts or period[f"total_{field}"] != sum(amounts):
+                issues.append(f"Period {number} {field} total differs from the reconciliation sheet")
+    if len(covered) != len(rows):
+        issues.append(f"{len(rows) - len(covered)} transactions fall outside reconciliation periods")
     return issues

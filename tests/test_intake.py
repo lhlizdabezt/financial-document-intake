@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -130,6 +131,25 @@ class IntakeTests(unittest.TestCase):
                          ["invoice_reference", "transfer_reference"])
         self.assertEqual(report["proposed_matches"][1]["targets"],
                          [{"source": "statement.xlsx", "sheet": "Sheet", "row": 4}])
+
+    def test_vietnamese_workbook_periods_and_printed_debit(self):
+        workbook = Workbook()
+        detail = workbook.active
+        detail.append(["Chứng từ\nNgày, tháng", "Chứng từ Số hiệu / Mã GD",
+                       "Diễn giải (Tóm tắt)", "Thu (Gửi vào)", "Chi (Rút ra)",
+                       "Còn lại", "Số dư in trên sao kê", "Số tiền ghi nợ"])
+        detail.append([date(2026, 11, 11), "TEST-A", "Payment", 0, 100, 200, 200, 80])
+        detail.append([date(2026, 11, 12), "TEST-B", "Transfer", 50, 0, 250, 250, 0])
+        summary = workbook.create_sheet("Summary")
+        summary.append(["Từ ngày", "Đến ngày", "Số dòng", "Số dư đầu kỳ", "Số dư đối chiếu",
+                        "Thu (Gửi vào)", "Chi (Rút ra)"])
+        summary.append([date(2026, 11, 11), date(2026, 11, 12), 2, 300, 250, 50, 100])
+        workbook.save(self.input / "statement.xlsx")
+        self.assertIn("1 documents, 0 flagged, 0 unreadable",
+                      self.run_intake("--default-currency", "VND"))
+        record = self.read_report()["documents"][0]
+        self.assertEqual(record["fields"]["transactions"][0]["debit"], "100")
+        self.assertEqual(record["fields"]["periods"][0]["closing_balance"], "250")
 
     def test_bank_pdf_preserves_empty_credit_or_debit_cells(self):
         bank_pdf(self.input / "statement.pdf")
