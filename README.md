@@ -1,0 +1,67 @@
+# Financial Document Intake
+
+A local Python tool for staging purchase invoices, payment evidence, and bank statements for review. It uses Tesseract's long short-term memory (LSTM) model to read scans, deterministic field extraction to build review candidates, and exact decimal arithmetic to check totals and balances. The existing ERP workbook and posting process remain the import authority.
+
+![Local document review workflow](docs/document-review.svg)
+
+## Inputs and outputs
+
+| Input | Expected structure | Review output |
+| --- | --- | --- |
+| Vietnamese e-invoice XML | Structured invoice XML with a DLHDon element | Invoice identity, dates, currency, parties, subtotal, VAT, total, and any available VAT groups |
+| Invoice or supporting-document PDF, JPEG, PNG, TIFF, or BMP | One invoice, payment receipt, payment voucher, delivery note, purchase order, or similar document | Labeled fields with source page and line numbers |
+| Bank statement PDF or image | Recognizable statement title and separate date, debit, and credit columns | Candidate transactions with source page and line numbers, opening and closing balance checks, and per-row checks when available |
+| Bank statement CSV or XLSX | Date, Debit, and Credit headers, with optional Description, Reference, and Balance columns | Candidate transactions with sheet or CSV row numbers |
+| Unrecognized input | Unsupported title, schema, or layout | Review flag when the format is supported, with successful documents in the same batch retained |
+
+Use one logical document per file. A multi-page PDF or TIFF can contain one logical document. For bank CSV and XLSX, put Currency, Opening Balance, and Closing Balance in two-cell rows. Use a separate file for each account statement. Text dates accept ISO format or day-first dates with a four-digit year. Excel date cells are accepted directly. Monetary strings follow the selected number format and are serialized as decimal strings in JSON.
+
+## Run locally
+
+1. Install Python 3.12 or later, then create an environment in the repository.
+
+   ~~~powershell
+   python -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   ~~~
+
+2. For images and scanned PDFs, install Tesseract 5 on your PATH. Install English and Vietnamese trained data for the default <code>vie+eng</code> mode. Install <code>osd</code> to enable orientation detection. Use <code>tesseract --list-langs</code> to check the available models. Use the existing local tessdata directory if it already contains the models. [Tesseract installation and model documentation](https://tesseract-ocr.github.io/tessdoc/)
+
+3. Point the command at a single file or an input directory. Pick a fresh report name on a local filesystem that supports hard links, such as NTFS.
+
+   ~~~powershell
+   .\.venv\Scripts\python.exe -m intake "C:\private\purchase-invoices" --output "C:\private\review\invoices.json" --tessdata-dir "C:\tools\tessdata"
+   .\.venv\Scripts\python.exe -m intake "C:\private\statements" --output "C:\private\review\bank.json" --default-currency VND
+   ~~~
+
+   Use <code>--number-format en-US</code> for US-style monetary strings. If the source contains no currency label, set <code>--default-currency</code> only when the source batch shares that currency. Use <code>--force-pdf-ocr</code> for PDFs with a damaged or partial embedded text layer. Start a separate batch with <code>--rotation 90</code>, <code>180</code>, or <code>270</code> for pages that need a known clockwise rotation. Use <code>--document-kind bank_statement</code> for a batch of known statement pages with unrecognized titles.
+
+4. Review the JSON against the original documents. Resolve all flags and verify invoice identities, VAT groups, transaction directions, balances, and references. Move confirmed values into the existing ERP workflow using the established 33-column import workbook and company-specific posting mappings.
+
+## Review logic
+
+- **Invoice identity** uses seller tax ID, series, and invoice number. Repeated source bytes and repeated identities are surfaced for review.
+- **Invoice totals** compare subtotal plus VAT with the stated total. When the XML supplies VAT groups, group amounts are checked against the corresponding invoice totals.
+- **Statement balances** compare the opening balance plus credits minus debits with the closing balance. Running balances and ascending transaction dates are checked when the source layout supplies them.
+- **Supporting records** propose a match when the invoice or transfer reference, amount, and currency agree with a validated candidate in the same batch. Multiple possible matches are shown as ambiguous. Keep related files in one input folder if cross-document proposals are needed.
+- **OCR candidates** remain flagged for comparison with the original page. Median OCR word confidence can help prioritize manual review. Confidence is a model score and does not establish the accuracy of any monetary value.
+
+The tool reads local files and starts a local OCR process. The JSON contains extracted financial values, references, source filenames, and hashes. Store it with the original records and keep those files outside version control. The source repository uses synthetic examples and tests.
+
+## Common questions
+
+**What happens to a distorted scan or unfamiliar bank layout?** The report flags extraction errors, missing fields, and reconciliation issues. Use an upright, sufficiently sharp crop and compare extracted fields against the page. Split combined documents before intake.
+
+**What if a valid payment covers several invoices?** The current match rule handles one exact amount and reference at a time. Review bulk payments, partial payments, refunds, renumbered files, and foreign exchange manually.
+
+**Can I import the JSON into ERP?** The JSON is a draft evidence report. Review it and use the established workbook process for account mappings, voucher numbers, and spreadsheet formatting.
+
+**What do the exit codes mean?** Exit 0 means the draft report was saved and files were readable. Exit 1 means saving failed. Exit 2 means invalid invocation or at least one unreadable document. When a report was saved, check its issues regardless of the exit code.
+
+## Verify
+
+~~~powershell
+python -m unittest discover -s tests -v
+~~~
+
+The tests build their own e-invoice XML, receipt PDFs, bank statements, and scan images. They check both statement directions, amounts, date parsing, duplicate handling, safe failure, and candidate matching. The OCR test requires Tesseract and either the English or Vietnamese model. Synthetic test results establish supported behavior for these fixtures. Review coverage on real layouts before using the output in accounting.

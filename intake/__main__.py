@@ -1,0 +1,280 @@
+"""Batch financial document intake. No network clients or ERP writes."""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from collections import defaultdict
+from dataclasses import replace
+from decimal import Decimal
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from .extract import (CURRENCY_CODES, bank_document, classify, table_statement,
+                      text_document, xml_invoice)
+from .readers import SUPPORTED, TABLES, DocumentReadError, OCR, read_pages, read_tables
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def invoice_identity(record):
+    fields = record["fields"]
+    if record["kind"] != "invoice":
+        return None
+    keys = [fields.get(name) for name in ("seller_tax_id", "series", "invoice_number")]
+    if not all(keys):
+        return None
+    seller, series, number = (value.replace(" ", "").upper() for value in keys)
+    if number.isdigit():
+        number = number.lstrip("0") or "0"
+    return seller, series, number
+
+
+def reference_number(value):
+    if not value:
+        return ""
+    value = str(value).strip().upper()
+    return (value.lstrip("0") or "0") if value.isdigit() else value
+
+
+def process_file(path, options):
+    suffix = path.suffix.casefold()
+    if suffix == ".xml":
+        kind, fields, evidence, issues = xml_invoice(path)
+        return kind, fields, evidence, issues, [{"method": "structured-xml"}]
+    if suffix in TABLES:
+        fields, evidence, issues = table_statement(read_tables(path), options.number_format,
+                                                  options.default_currency)
+        return "bank_statement", fields, evidence, issues, [{"method": "structured-table"}]
+
+    pages = read_pages(path, options.ocr)
+    original = process_pages(pages, options)
+    kind, fields, _, issues, methods = original
+    if not any(source["method"] == "tesseract-lstm" for source in methods):
+        return original
+    if kind != "unknown" and not any(not issue.startswith("Compare OCR") for issue in issues):
+        return original
+    try:
+        alternative_pages = read_pages(path, replace(options.ocr, segmentation="3"))
+        alternative = process_pages(alternative_pages, options)
+    except (DocumentReadError, subprocess.TimeoutExpired):
+        return original
+    if extraction_rank(alternative) <= extraction_rank(original):
+        return original
+    alternative[3].append("OCR page segmentation fallback used")
+    return alternative
+
+
+def extraction_rank(result):
+    kind, fields, _, issues, _ = result
+    if kind == "unknown":
+        return 0, 0, -len(issues)
+    if kind == "bank_statement":
+        count = len(fields["transactions"])
+        required = ("opening_balance", "closing_balance", "currency")
+    elif kind == "invoice":
+        count = 0
+        required = ("invoice_number", "date", "seller_tax_id", "subtotal", "tax", "total", "currency")
+    else:
+        count = 0
+        required = ("date", "total", "currency", "document_reference", "transfer_reference")
+    return 1, count + sum(fields.get(name) is not None for name in required), -len(issues)
+
+
+def process_pages(pages, options):
+    kind, issues = classify(pages)
+    if options.document_kind and options.document_kind != kind:
+        issues.append(f"Input kind set to {options.document_kind} for this run")
+        kind = options.document_kind
+    sources = []
+    for page in pages:
+        confidence = page.median_confidence()
+        source = {"page": page.number, "method": page.method}
+        if page.method == "tesseract-lstm":
+            issues.append(f"Compare OCR values with source page {page.number}")
+            source["median_word_confidence"] = confidence
+        if not page.lines:
+            issues.append(f"No text extracted from page {page.number}")
+        sources.append(source)
+
+    fields, evidence = {}, {}
+    if kind in {"invoice", "supporting_document"}:
+        fields, evidence, extra = text_document(pages, kind, options.number_format,
+                                                options.default_currency)
+        issues.extend(extra)
+    elif kind == "bank_statement":
+        fields, evidence, extra = bank_document(pages, options.number_format,
+                                                options.default_currency)
+        issues.extend(extra)
+    return kind, fields, evidence, issues, sources
+
+
+def candidates(records):
+    invoices, transfers = defaultdict(list), defaultdict(list)
+    for record in records:
+        fields = record["fields"]
+        if record["kind"] == "invoice" and not record["issues"]:
+            key = (reference_number(fields.get("invoice_number")),
+                   fields.get("total"), fields.get("currency"))
+            invoices[key].append(record["source"])
+        if record["kind"] == "bank_statement" and fields.get("currency") and not record["issues"]:
+            for row in fields.get("transactions", []):
+                if row["reference"] and row["debit"]:
+                    key = row["reference"].strip().upper(), row["debit"], fields["currency"]
+                    transfers[key].append({"source": record["source"], **row["evidence"]})
+
+    proposals = []
+    for record in records:
+        if record["kind"] != "supporting_document":
+            continue
+        fields = record["fields"]
+        amount, currency = fields.get("total"), fields.get("currency")
+        if amount is None or amount <= 0 or not currency:
+            continue
+        invoice = reference_number(fields.get("invoice_reference"))
+        transfer = str(fields.get("transfer_reference") or "").strip().upper()
+        matches = [
+            ("invoice_reference", invoices.get((invoice, amount, currency), [])),
+            ("transfer_reference", transfers.get((transfer, amount, currency), []))
+        ]
+        for by, found in matches:
+            if found:
+                proposals.append({"source": record["source"], "matched_by": by,
+                                  "status": "unique_candidate" if len(found) == 1 else "ambiguous",
+                                  "targets": found})
+    return proposals
+
+
+def scan_paths(source):
+    if source.is_file():
+        if source.suffix.casefold() in SUPPORTED:
+            yield source, source.name
+        return
+    for directory, subdirectories, files in source.walk(follow_symlinks=False):
+        subdirectories[:] = [
+            name for name in sorted(subdirectories, key=str.casefold)
+            if not (directory / name).is_junction()
+            and name not in {".git", ".venv", "__pycache__"}
+        ]
+        for name in sorted(files, key=str.casefold):
+            path = directory / name
+            if path.suffix.casefold() in SUPPORTED and not path.is_symlink():
+                yield path, path.relative_to(source).as_posix()
+
+
+def build_report(source, options):
+    records = []
+    by_hash = {}
+    by_identity = defaultdict(list)
+    for path, label in scan_paths(source):
+        digest = None
+        fields, evidence, methods = {}, {}, []
+        try:
+            digest = sha256(path)
+            if digest in by_hash:
+                kind, issues = "duplicate_file", [f"Identical bytes to {by_hash[digest]}"]
+            else:
+                kind, fields, evidence, issues, methods = process_file(path, options)
+                if sha256(path) != digest:
+                    raise DocumentReadError("File changed while being read")
+                by_hash[digest] = label
+        except subprocess.TimeoutExpired:
+            kind, issues = "error", ["OCR timed out"]
+        except DocumentReadError as error:
+            kind, issues = "error", [str(error)]
+        except Exception as error:
+            # Keep the rest of the batch moving if an individual input is damaged.
+            kind, issues = "error", [f"Reader could not process file ({type(error).__name__})"]
+        if kind == "error":
+            fields, evidence, methods = {}, {}, []
+        record = {"source": label, "sha256": digest, "kind": kind, "methods": methods,
+                  "fields": fields, "evidence": evidence, "issues": list(dict.fromkeys(issues))}
+        if identity := invoice_identity(record):
+            by_identity[identity].append(record)
+        records.append(record)
+
+    for copies in by_identity.values():
+        if len(copies) > 1:
+            for record in copies:
+                others = [item["source"] for item in copies if item is not record]
+                record["issues"].append("Possible duplicate invoice: " + ", ".join(others))
+    for record in records:
+        record["status"] = "review_needed" if record["issues"] else "candidate"
+
+    return {"schema_version": 1, "stage": "review_required", "documents": records,
+            "proposed_matches": candidates(records)}
+
+
+def encode_decimal(value):
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    raise TypeError(f"Unsupported JSON type: {type(value).__name__}")
+
+
+def save_report(report, output):
+    payload = json.dumps(report, default=encode_decimal, ensure_ascii=False, indent=2) + "\n"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", delete=False,
+                                dir=output.parent, suffix=".tmp") as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Publish the complete report without replacing an existing file.
+        os.link(temporary, output)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="Document or folder to scan recursively")
+    parser.add_argument("--output", type=Path, required=True, help="New private JSON report")
+    parser.add_argument("--number-format", choices=("vi-VN", "en-US"), default="vi-VN")
+    parser.add_argument("--default-currency", choices=sorted(CURRENCY_CODES))
+    parser.add_argument("--document-kind", choices=("invoice", "supporting_document", "bank_statement"),
+                        help="Optional classification override for a batch of PDFs or images")
+    parser.add_argument("--ocr-language", default="vie+eng")
+    parser.add_argument("--tessdata-dir", type=Path)
+    parser.add_argument("--force-pdf-ocr", action="store_true")
+    parser.add_argument("--rotation", choices=("auto", "0", "90", "180", "270"), default="auto",
+                        help="Clockwise scan rotation in degrees, or Tesseract auto orientation")
+    parser.add_argument("--ocr-timeout", type=int, default=90, help="Seconds per scanned page")
+    options = parser.parse_args(argv)
+    source, output = options.source.resolve(), options.output.resolve()
+    if not source.exists():
+        parser.error("Source path does not exist")
+    if output.suffix.casefold() != ".json":
+        parser.error("Output must be a .json file")
+    if output.exists():
+        parser.error("Output already exists. Choose a new file name.")
+    if options.ocr_timeout <= 0:
+        parser.error("OCR timeout must be greater than zero")
+    options.ocr = OCR(options.ocr_language, options.tessdata_dir, options.force_pdf_ocr,
+                      options.ocr_timeout, options.rotation)
+
+    report = build_report(source, options)
+    records = report["documents"]
+    if not records:
+        parser.error("No supported documents found")
+    try:
+        save_report(report, output)
+    except OSError as error:
+        print(f"Could not save report ({type(error).__name__})", file=sys.stderr)
+        return 1
+    flagged = sum(record["status"] == "review_needed" for record in records)
+    errors = sum(record["kind"] == "error" for record in records)
+    print(f"Report saved: {len(records)} documents, {flagged} flagged, {errors} unreadable.")
+    return 2 if errors else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

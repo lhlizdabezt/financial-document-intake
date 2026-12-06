@@ -1,0 +1,195 @@
+"""Tests generate their own accounting fixtures. No business data is required."""
+
+import csv
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from decimal import Decimal
+from pathlib import Path
+
+import pymupdf
+from openpyxl import Workbook
+from PIL import Image, ImageDraw, ImageFont
+
+from intake.extract import parse_amount, parse_date
+
+
+INVOICE_XML = """<HDon xmlns="urn:synthetic:invoice"><DLHDon>
+  <TTChung><SHDon>00000012</SHDon><KHHDon>TEST26</KHHDon>
+    <NLap>2026-11-10</NLap><DVTTe>VND</DVTTe></TTChung>
+  <NDHDon>
+    <NBan><Ten>Example Supplier</Ten><MST>0000000000</MST></NBan>
+    <NMua><Ten>Example Buyer</Ten><MST>0000000001</MST></NMua>
+    <TToan><TgTCThue>100000</TgTCThue><TgTThue>8000</TgTThue><TgTTTBSo>108000</TgTTTBSo>
+      <THTTLTSuat><LTSuat><TSuat>8%</TSuat><ThTien>100000</ThTien><TThue>8000</TThue>
+      </LTSuat></THTTLTSuat>
+    </TToan>
+  </NDHDon>
+</DLHDon></HDon>"""
+
+RECEIPT_LINES = [
+    "Payment Receipt",
+    "Receipt No: TEST-REC-001",
+    "Date: 2026-11-11",
+    "Invoice Reference: 12",
+    "Transfer Reference: TEST-REF-A",
+    "Amount Paid: 108.000 VND",
+]
+
+BANK_ROWS = [
+    ("Currency", "VND"),
+    ("Opening Balance", 300000),
+    ("Date", "Description", "Reference", "Debit", "Credit", "Balance"),
+    ("2026-11-11", "Supplier payment", "TEST-REF-A", 108000, None, 192000),
+    ("2026-11-12", "Account funding", "TEST-REF-B", None, 10000, 202000),
+    ("Closing Balance", 202000),
+]
+
+
+def text_pdf(path, lines):
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        for index, text in enumerate(lines, 1):
+            page.insert_text((36, 25 * index), text, fontsize=12)
+        doc.save(path)
+
+
+def bank_pdf(path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=700, height=400)
+        records = [
+            ("Bank Statement",), ("Currency: VND",), ("Opening Balance: 300.000",),
+            BANK_ROWS[2], BANK_ROWS[3], BANK_ROWS[4], ("Closing Balance: 202.000",)
+        ]
+        for index, row in enumerate(records, 1):
+            for left, value in zip((30, 150, 295, 425, 510, 600), row):
+                if value is not None:
+                    page.insert_text((left, 30 * index), str(value), fontsize=12)
+        doc.save(path)
+
+
+def write_csv(path, rows):
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        csv.writer(stream).writerows(rows)
+
+
+class IntakeTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.input = self.root / "input"
+        self.input.mkdir()
+        self.report = self.root / "review.json"
+
+    def run_intake(self, *flags, code=0):
+        result = subprocess.run([sys.executable, "-m", "intake", str(self.input),
+                                 "--output", str(self.report), *flags],
+                                text=True, capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(result.returncode, code, result.stderr)
+        return result.stdout
+
+    def read_report(self):
+        return json.loads(self.report.read_text(encoding="utf-8"))
+
+    def test_numbers_and_dates(self):
+        cases = [
+            ("1.234.567,50 VND", "vi-VN", Decimal("1234567.50")),
+            ("(1,234.50)", "en-US", Decimal("-1234.50")),
+            ("1.23.456", "vi-VN", None),
+            ("1,234 567", "en-US", None),
+            ("123o", "vi-VN", None),
+            ("12 000 000 ₫", "vi-VN", Decimal("12000000"))
+        ]
+        for value, format_, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(parse_amount(value, format_), expected)
+        self.assertEqual(parse_date("Ngày 7 tháng 12 năm 2026"), "2026-12-07")
+        self.assertEqual(parse_date("29/02/2024"), "2024-02-29")
+        self.assertIsNone(parse_date("29/02/2026"))
+
+    def test_invoice_receipt_and_xlsx_reconcile(self):
+        (self.input / "invoice.xml").write_text(INVOICE_XML, encoding="utf-8")
+        text_pdf(self.input / "receipt.pdf", RECEIPT_LINES)
+        workbook = Workbook()
+        for row in BANK_ROWS:
+            workbook.active.append(row)
+        workbook.save(self.input / "statement.xlsx")
+        self.assertIn("3 documents, 0 flagged, 0 unreadable", self.run_intake())
+        report = self.read_report()
+        records = {record["kind"]: record for record in report["documents"]}
+        self.assertEqual(records["invoice"]["fields"]["invoice_number"], "00000012")
+        self.assertEqual(records["invoice"]["fields"]["vat_groups"][0]["base"], "100000")
+        self.assertEqual(records["supporting_document"]["evidence"]["total"]["page"], 1)
+        self.assertEqual(records["bank_statement"]["fields"]["transactions"][0]["debit"], "108000")
+        self.assertEqual(report["stage"], "review_required")
+        self.assertEqual([match["matched_by"] for match in report["proposed_matches"]],
+                         ["invoice_reference", "transfer_reference"])
+        self.assertEqual(report["proposed_matches"][1]["targets"],
+                         [{"source": "statement.xlsx", "sheet": "Sheet", "row": 4}])
+
+    def test_bank_pdf_preserves_empty_credit_or_debit_cells(self):
+        bank_pdf(self.input / "statement.pdf")
+        self.assertIn("1 documents, 0 flagged, 0 unreadable", self.run_intake())
+        rows = self.read_report()["documents"][0]["fields"]["transactions"]
+        self.assertEqual([(row["debit"], row["credit"]) for row in rows],
+                         [("108000", "0"), ("0", "10000")])
+
+    def test_duplicates_and_incorrect_statement_balance(self):
+        (self.input / "a.xml").write_text(INVOICE_XML, encoding="utf-8")
+        (self.input / "b.xml").write_text(INVOICE_XML, encoding="utf-8")
+        (self.input / "c.xml").write_text(INVOICE_XML.replace("Example Buyer", "Other Buyer"),
+                                        encoding="utf-8")
+        write_csv(self.input / "statement.csv", [*BANK_ROWS[:-1], ("Closing Balance", "200.001")])
+        self.assertIn("4 documents, 4 flagged, 0 unreadable", self.run_intake())
+        records = {record["source"]: record for record in self.read_report()["documents"]}
+        self.assertEqual(records["b.xml"]["kind"], "duplicate_file")
+        self.assertIn("Possible duplicate invoice: c.xml", records["a.xml"]["issues"])
+        self.assertIn("Opening balance plus credits minus debits differs from closing balance",
+                      records["statement.csv"]["issues"])
+
+    def test_corrupt_input_does_not_drop_valid_documents_or_overwrite(self):
+        (self.input / "bad.pdf").write_bytes(b"not a valid PDF")
+        (self.input / "invoice.xml").write_text(INVOICE_XML, encoding="utf-8")
+        self.assertIn("2 documents, 1 flagged, 1 unreadable", self.run_intake(code=2))
+        before = self.report.read_bytes()
+        self.run_intake(code=2)
+        self.assertEqual(self.report.read_bytes(), before)
+
+    @unittest.skipUnless(shutil.which("tesseract"), "Tesseract executable unavailable")
+    def test_lstm_scan_and_image_only_pdf(self):
+        langs = subprocess.check_output(["tesseract", "--list-langs"], encoding="utf-8")
+        language = next((name for name in ("eng", "vie") if name in langs.splitlines()), None)
+        if language is None:
+            self.skipTest("Tesseract needs eng or vie trained data")
+        lines = [
+            "VAT Invoice", "Invoice Number: 00000012", "Invoice Series: TEST26",
+            "Date: 2026-11-10", "Seller: Example Supplier", "Seller Tax ID: 1234506789",
+            "Subtotal: 100000 VND", "VAT Amount: 8000 VND", "Total: 108000 VND",
+        ]
+        width, height = 1400, 900
+        image = Image.new("RGB", (width, height), "white")
+        font = ImageFont.load_default(size=50)
+        draw = ImageDraw.Draw(image)
+        for index, line in enumerate(lines):
+            draw.text((55, 50 + index * 78), line, font=font, fill="black")
+        image.save(self.input / "invoice.png")
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=width / 3, height=height / 3)
+            page.insert_image(page.rect, filename=self.input / "invoice.png")
+            doc.save(self.input / "invoice.pdf")
+        self.assertIn("2 documents, 2 flagged, 0 unreadable",
+                      self.run_intake("--ocr-language", language))
+        for record in self.read_report()["documents"]:
+            self.assertEqual(record["kind"], "invoice")
+            self.assertEqual(record["fields"]["total"], "108000")
+            self.assertEqual(record["fields"]["seller_tax_id"], "1234506789")
+            self.assertEqual(record["methods"][0]["method"], "tesseract-lstm")
+            self.assertIn("Compare OCR values with source page 1", record["issues"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,194 @@
+"""Read local inputs while retaining the source page and word positions."""
+
+import csv
+import io
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from statistics import median
+
+import pymupdf
+from openpyxl import load_workbook
+from PIL import Image, ImageOps
+
+IMAGES = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}
+TABLES = {".csv", ".xlsx"}
+SUPPORTED = IMAGES | TABLES | {".pdf", ".xml"}
+
+
+class DocumentReadError(ValueError):
+    """Reader error whose message contains no document contents."""
+
+
+@dataclass(frozen=True)
+class Word:
+    value: str
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    confidence: float | None = None
+
+    @property
+    def middle_y(self):
+        return (self.y0 + self.y1) / 2
+
+
+@dataclass(frozen=True)
+class Line:
+    text: str
+    words: tuple[Word, ...]
+
+
+@dataclass(frozen=True)
+class Page:
+    number: int
+    method: str
+    lines: tuple[Line, ...]
+
+    def median_confidence(self):
+        scores = [word.confidence for line in self.lines for word in line.words
+                  if word.confidence is not None]
+        return round(median(scores), 1) if scores else None
+
+
+@dataclass(frozen=True)
+class OCR:
+    language: str
+    tessdata: Path | None
+    force_pdf: bool
+    timeout: int
+
+    rotation: str = "auto"
+    segmentation: str = "11"
+
+    @staticmethod
+    def encode_image(image):
+        stream = io.BytesIO()
+        image.save(stream, format="PNG", dpi=(300, 300))
+        return stream.getvalue()
+
+    def detect_rotation(self, executable, data, tessdata_options):
+        completed = subprocess.run([executable, "stdin", "stdout", "--psm", "0", "--dpi", "300",
+                                   "-l", "osd", *tessdata_options], input=data,
+                                   capture_output=True, timeout=self.timeout)
+        result = completed.stdout.decode("utf-8", errors="replace")
+        degrees = re.search(r"^Rotate:\s*(90|180|270)\s*$", result, re.M)
+        confidence = re.search(r"^Orientation confidence:\s*(\d+(?:\.\d+)?)\s*$", result, re.M)
+        if completed.returncode == 0 and degrees and confidence and float(confidence[1]) >= 5:
+            return int(degrees[1])
+        return 0
+
+    def run(self, image):
+        executable = shutil.which("tesseract")
+        if not executable:
+            raise DocumentReadError("Tesseract 5 is required to read image pages.")
+        normalized = ImageOps.autocontrast(ImageOps.grayscale(ImageOps.exif_transpose(image)))
+        normalized.thumbnail((3200, 3200), reducing_gap=2)
+        tessdata_options = ["--tessdata-dir", str(self.tessdata)] if self.tessdata else []
+        image_bytes = self.encode_image(normalized)
+        if self.rotation == "auto":
+            rotation = self.detect_rotation(executable, image_bytes, tessdata_options)
+        else:
+            rotation = int(self.rotation)
+        if rotation:
+            image_bytes = self.encode_image(normalized.rotate(-rotation, expand=True))
+        words = self.recognize(executable, image_bytes, tessdata_options)
+        scores = [word.confidence for word in words]
+        if self.rotation == "auto" and (len(scores) < 10 or median(scores) < 65):
+            for angle in (90, 270, 180):
+                if angle == rotation:
+                    continue
+                alternative = self.recognize(executable,
+                                             self.encode_image(normalized.rotate(-angle, expand=True)),
+                                             tessdata_options)
+                quality = sum(word.confidence >= 75 for word in words)
+                alternative_quality = sum(word.confidence >= 75 for word in alternative)
+                if alternative_quality > 1.25 * quality + 3:
+                    words = alternative
+        return words
+
+    def recognize(self, executable, image_bytes, tessdata_options):
+        command = [executable, "stdin", "stdout", "--oem", "1", "--psm", self.segmentation, "--dpi", "300",
+                   "-l", self.language, *tessdata_options, "-c", "tessedit_create_tsv=1"]
+        completed = subprocess.run(command, input=image_bytes, capture_output=True,
+                                   timeout=self.timeout)
+        stderr = completed.stderr.decode("utf-8", errors="replace")
+        if completed.returncode or "Failed loading language" in stderr:
+            raise DocumentReadError(
+                "Tesseract could not read this page. Check the installed language models."
+            )
+        rows = csv.DictReader(io.StringIO(completed.stdout.decode("utf-8")), delimiter="\t")
+        if rows.fieldnames is None or "level" not in rows.fieldnames:
+            raise DocumentReadError("Tesseract did not return tabular OCR data.")
+        words = []
+        for row in rows:
+            if row.get("level") != "5" or not (value := (row.get("text") or "").strip()):
+                continue
+            left, top, width, height = (int(row[key]) for key in ("left", "top", "width", "height"))
+            words.append(Word(value, left, top, left + width, top + height, float(row["conf"])))
+        return words
+
+
+def group_lines(words):
+    if not words:
+        return ()
+    tolerance = max(1, 0.38 * median(word.y1 - word.y0 for word in words))
+    groups = []
+    for word in sorted(words, key=lambda item: (item.middle_y, item.x0)):
+        if not groups or word.middle_y - groups[-1][0].middle_y > tolerance:
+            groups.append([])
+        groups[-1].append(word)
+    result = []
+    for group in groups:
+        ordered = tuple(sorted(group, key=lambda word: word.x0))
+        result.append(Line(" ".join(word.value for word in ordered), ordered))
+    return tuple(result)
+
+
+def read_pages(path, ocr):
+    if path.suffix.casefold() in IMAGES:
+        with Image.open(path) as image:
+            pages = []
+            for index in range(getattr(image, "n_frames", 1)):
+                image.seek(index)
+                pages.append(Page(index + 1, "tesseract-lstm", group_lines(ocr.run(image))))
+            return tuple(pages)
+
+    pages = []
+    with pymupdf.open(path) as document:
+        if document.needs_pass:
+            raise DocumentReadError("Password-protected PDF requires an unlocked local copy.")
+        for index, page in enumerate(document, 1):
+            words = [Word(value, left, top, right, bottom)
+                     for left, top, right, bottom, value, *_ in page.get_text("words")]
+            # Use OCR when a page has too little embedded text to describe the document.
+            if ocr.force_pdf or sum(len(word.value) for word in words) < 30:
+                pixmap = page.get_pixmap(dpi=300, colorspace=pymupdf.csGRAY)
+                image = Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
+                pages.append(Page(index, "tesseract-lstm", group_lines(ocr.run(image))))
+            else:
+                pages.append(Page(index, "pdf-text", group_lines(words)))
+    return tuple(pages)
+
+
+def read_tables(path):
+    if path.suffix.casefold() == ".csv":
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            preview = stream.read(4096)
+            stream.seek(0)
+            try:
+                dialect = csv.Sniffer().sniff(preview, delimiters=",;\t")
+            except csv.Error:
+                dialect = "excel"
+            yield "CSV", list(csv.reader(stream, dialect))
+        return
+
+    workbook = load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    try:
+        for sheet in workbook.worksheets:
+            yield sheet.title, list(sheet.iter_rows(values_only=True))
+    finally:
+        workbook.close()

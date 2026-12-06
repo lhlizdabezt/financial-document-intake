@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 285" role="img" aria-labelledby="title desc">
+  <title id="title">Financial document review workflow</title>
+  <desc id="desc">Read local documents, extract and reconcile draft fields, then compare the review report with the original evidence.</desc>
+  <rect width="1000" height="285" rx="18" fill="#0c1721"/>
+  <g font-family="Arial, sans-serif">
+    <text x="36" y="52" font-size="30" font-weight="700" fill="#f2f6fa">Financial document review</text>
+    <text x="36" y="83" font-size="18" fill="#bfd0dd">Local intake for invoices, payment evidence, and statements</text>
+    <g fill="#182938" stroke="#3c5769">
+      <rect x="36" y="112" width="280" height="137" rx="12"/>
+      <rect x="360" y="112" width="280" height="137" rx="12"/>
+      <rect x="684" y="112" width="280" height="137" rx="12"/>
+    </g>
+    <g fill="#f2f6fa" font-weight="700" font-size="21">
+      <text x="58" y="148">Read the source</text>
+      <text x="382" y="148">Check the figures</text>
+      <text x="706" y="148">Review the draft</text>
+    </g>
+    <g fill="#bfd0dd" font-size="17">
+      <text x="58" y="184">Structured XML and tables</text>
+      <text x="58" y="211">PDF text or local OCR</text>
+      <text x="382" y="184">VAT and invoice totals</text>
+      <text x="382" y="211">Debits, credits, and balances</text>
+      <text x="706" y="184">Page and row references</text>
+      <text x="706" y="211">Candidates require review</text>
+    </g>
+    <g fill="#89ddc9">
+      <path d="M329 174h12v-6l9 9-9 9v-6h-12z"/>
+      <path d="M653 174h12v-6l9 9-9 9v-6h-12z"/>
+    </g>
+  </g>
+</svg>
