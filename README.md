@@ -4,7 +4,9 @@ A local Python tool that stages purchase invoices, payment evidence, and bank st
 
 ![Local document review workflow](docs/document-review.svg)
 
-Download the [synthetic input documents](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-inputs.zip) and [Excel review workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.xlsx) for a worked example covering a scanned invoice, a payment receipt, and a bank statement.
+Download the [synthetic scans](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-inputs.zip) and the [Excel review workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.xlsx) for a worked example covering an invoice, a payment receipt, and a bank statement. Each input is a raster image.
+
+![Synthetic bank statement with separate debit, credit, and running-balance columns](docs/synthetic-statement.png)
 
 ## Inputs and outputs
 
@@ -40,15 +42,15 @@ Use one logical document per file. A multi-page PDF or TIFF can contain one logi
 
 4. Review the report against the original documents. In Excel, start with **Issues**, then check the document rows, VAT groups, bank transactions, period totals, field evidence, and proposed matches. Source references identify PDF or OCR page and extracted line numbers, or spreadsheet sheet and row numbers. Excel stores amounts as text to preserve exact decimal values and invoice references as text to retain leading zeros. Move confirmed values into the ERP workflow using the existing 33-column import workbook and company-specific posting mappings.
 
-To reproduce the sample workbook, extract `synthetic-inputs.zip` and pass the extracted folder to the same command with a new `.xlsx` output path. The **Proposed Matches** sheet shows one OCR match for the invoice and one structured match for the bank debit.
+To reproduce the sample workbook, extract `synthetic-inputs.zip` and pass the extracted folder to the command with a new `.xlsx` output path. The **Bank Transactions** sheet shows one debit and one credit. The **Proposed Matches** sheet links the receipt to the invoice and to the bank debit. Both proposals are marked `ocr_review_needed` and include the source filename. The bank match also includes the page and line for the debit.
 
 ## Review logic
 
 - **Invoice identity** uses seller tax ID, series, and invoice number. For common Vietnamese layouts, the tool can read an invoice number near its series and distinguish a generic tax code in the seller block from a tax code in the buyer block. Repeated source bytes and repeated identities are surfaced for review.
 - **Invoice totals** compare subtotal plus VAT with the stated total. When the XML supplies VAT groups, group amounts are checked against the corresponding invoice totals.
 - **Statement balances** compare the opening balance plus credits minus debits with the closing balance. Running balances and ascending transaction dates are checked when the source layout supplies them.
-- **Supporting records** propose a match when the invoice or transfer reference, amount, and currency agree with a candidate in the same batch and the records pass the relevant field checks. Matches that rely on OCR are labeled `ocr_review_needed`. Multiple possible matches are shown as ambiguous. Keep related files in one input folder if cross-document proposals are needed.
-- **OCR candidates** remain flagged for comparison with the original page. The tool checks both geometric rows and Tesseract's own text lines so neighboring blocks can remain separate. Median OCR word confidence is a model score that can help prioritize review.
+- **Supporting records** propose a match when the invoice or transfer reference, amount, and currency agree with a candidate in the same batch and the records pass the relevant field checks. Conflicting currency codes within an invoice or supporting document prevent a proposal. Matches that rely on OCR are labeled `ocr_review_needed`. Multiple possible matches are shown as ambiguous. Keep related files in one input folder if cross-document proposals are needed.
+- **OCR candidates** remain flagged for comparison with the original page. The tool checks both geometric rows and Tesseract's own text lines so neighboring blocks can remain separate. If a recognized bank scan has extraction or balance issues, the tool can retry using Tesseract's single-block segmentation mode and retain a better result. Median OCR word confidence is a model score that can help prioritize review.
 
 The tool reads local files and starts a local OCR process. The reports contain extracted financial values, references, source filenames, and hashes. Store them with the original records and keep those files outside version control. The source repository uses synthetic examples and tests.
 
@@ -68,4 +70,4 @@ The tool reads local files and starts a local OCR process. The reports contain e
 python -m unittest discover -s tests -v
 ~~~
 
-The tests build their own e-invoice XML, receipt PDFs, bank statements, and scan images. They check both statement directions, amounts, date parsing, duplicate handling, safe failure, candidate matching, and spreadsheet round-tripping. The OCR test requires Tesseract and either the English or Vietnamese model. Compare results against the original documents when reviewing a new layout.
+The tests build their own e-invoice XML, receipt PDFs, bank statements, and scan images. They check debit and credit parsing, dates, duplicate handling, failed inputs, match proposals, currency conflicts, and spreadsheet round-tripping. The OCR tests require Tesseract and either the English or Vietnamese model. Compare results against the original documents when reviewing a new layout.

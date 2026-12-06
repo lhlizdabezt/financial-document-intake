@@ -124,13 +124,18 @@ def finite_decimal(value):
     return None
 
 
-def currency_code(value):
+def currency_codes(value):
     if not value:
-        return None
+        return set()
     upper = value.upper()
     codes = CURRENCY_CODES.intersection(re.findall(r"\b[A-Z]{3}\b", upper))
     if re.search(r"(?:^|\W)(?:VNĐ|VIETNAMESE DONG)(?:$|\W)|₫", upper):
         codes.add("VND")
+    return codes
+
+
+def currency_code(value):
+    codes = currency_codes(value)
     return next(iter(codes)) if len(codes) == 1 else None
 
 
@@ -230,8 +235,15 @@ def text_document(pages, kind, number_format, default_currency):
             if "date" in fields:
                 break
     raw_currency = fields.get("currency")
-    fields["currency"] = currency_code(raw_currency) or currency_code(fields.get("total"))
-    if not fields["currency"] and not raw_currency:
+    declared = currency_codes(raw_currency)
+    amounts = set().union(*(currency_codes(fields.get(field)) for field in ("subtotal", "tax", "total")))
+    currencies = declared | amounts
+    if len(currencies) > 1:
+        issues.append("Conflicting currency codes in document fields")
+    elif raw_currency and not declared:
+        issues.append("Unrecognized currency label")
+    fields["currency"] = next(iter(currencies)) if len(currencies) == 1 else None
+    if not currencies and not raw_currency:
         fields["currency"] = default_currency
     fields["date"] = parse_date(fields.get("date"))
     for field in ("subtotal", "tax", "total"):

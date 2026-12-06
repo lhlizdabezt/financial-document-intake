@@ -55,22 +55,26 @@ def process_file(path, options):
                                                   options.default_currency)
         return "bank_statement", fields, evidence, issues, [{"method": "structured-table"}]
 
-    pages = read_pages(path, options.ocr)
-    original = process_pages(pages, options)
-    kind, fields, _, issues, methods = original
+    result = process_pages(read_pages(path, options.ocr), options)
+    kind, _, _, issues, methods = result
     if not any(source["method"] == "tesseract-lstm" for source in methods):
-        return original
-    if kind != "unknown" and not any(not issue.startswith("Compare OCR") for issue in issues):
-        return original
-    try:
-        alternative_pages = read_pages(path, replace(options.ocr, segmentation="3"))
-        alternative = process_pages(alternative_pages, options)
-    except (DocumentReadError, subprocess.TimeoutExpired):
-        return original
-    if extraction_rank(alternative) <= extraction_rank(original):
-        return original
-    alternative[3].append(OCR_FALLBACK_ISSUE)
-    return alternative
+        return result
+    fallback_modes = ("3", "6") if kind == "bank_statement" else ("3",)
+    original = result
+    for mode in fallback_modes:
+        if kind != "unknown" and all(issue.startswith("Compare OCR") for issue in issues):
+            break
+        try:
+            pages = read_pages(path, replace(options.ocr, segmentation=mode))
+            alternative = process_pages(pages, options)
+        except (DocumentReadError, subprocess.TimeoutExpired):
+            continue
+        if extraction_rank(alternative) > extraction_rank(result):
+            result = alternative
+            kind, _, _, issues, _ = result
+    if result is not original:
+        issues.append(OCR_FALLBACK_ISSUE)
+    return result
 
 
 def extraction_rank(result):

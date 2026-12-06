@@ -75,6 +75,11 @@ def bank_pdf(path):
         doc.save(path)
 
 
+def rasterize_first_page(pdf, image):
+    with pymupdf.open(pdf) as doc:
+        doc[0].get_pixmap(dpi=300).save(image)
+
+
 def write_csv(path, rows):
     with path.open("w", encoding="utf-8", newline="") as stream:
         csv.writer(stream).writerows(rows)
@@ -263,6 +268,17 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual([(row["debit"], row["credit"]) for row in rows],
                          [("108000", "0"), ("0", "10000")])
 
+    def test_conflicting_currency_keeps_payment_out_of_proposals(self):
+        invoice = INVOICE_XML.replace("<DVTTe>VND</DVTTe>", "<DVTTe>USD</DVTTe>")
+        (self.input / "invoice.xml").write_text(invoice, encoding="utf-8")
+        text_pdf(self.input / "receipt.pdf", [*RECEIPT_LINES, "Currency: USD"])
+        self.assertIn("2 documents, 1 flagged, 0 unreadable", self.run_intake())
+        report = self.read_report()
+        receipt = next(record for record in report["documents"] if record["kind"] == "supporting_document")
+        self.assertIn("Conflicting currency codes in document fields", receipt["issues"])
+        self.assertIsNone(receipt["fields"]["currency"])
+        self.assertEqual(report["proposed_matches"], [])
+
     def test_duplicates_and_incorrect_statement_balance(self):
         (self.input / "a.xml").write_text(INVOICE_XML, encoding="utf-8")
         (self.input / "b.xml").write_text(INVOICE_XML, encoding="utf-8")
@@ -283,6 +299,27 @@ class IntakeTests(unittest.TestCase):
         before = self.report.read_bytes()
         self.run_intake(code=2)
         self.assertEqual(self.report.read_bytes(), before)
+
+    @unittest.skipUnless(shutil.which("tesseract"), "Tesseract executable unavailable")
+    def test_ocr_supporting_record_and_bank_columns(self):
+        available = subprocess.check_output(["tesseract", "--list-langs"], encoding="utf-8").splitlines()
+        language = next((name for name in ("vie", "eng") if name in available), None)
+        if language is None:
+            self.skipTest("Tesseract needs Vietnamese or English trained data")
+        receipt, statement = self.root / "receipt.pdf", self.root / "statement.pdf"
+        text_pdf(receipt, RECEIPT_LINES)
+        bank_pdf(statement)
+        rasterize_first_page(receipt, self.input / "receipt.png")
+        rasterize_first_page(statement, self.input / "statement.png")
+        self.assertIn("2 documents, 2 flagged, 0 unreadable", self.run_intake("--ocr-language", language))
+        report = self.read_report()
+        bank = next(record for record in report["documents"] if record["kind"] == "bank_statement")
+        self.assertEqual([(row["debit"], row["credit"]) for row in bank["fields"]["transactions"]],
+                         [("108000", "0"), ("0", "10000")])
+        self.assertEqual(report["proposed_matches"], [{
+            "source": "receipt.png", "matched_by": "transfer_reference", "status": "ocr_review_needed",
+            "targets": [{"source": "statement.png", "page": 1, "line": 5}],
+        }])
 
     @unittest.skipUnless(shutil.which("tesseract"), "Tesseract executable unavailable")
     def test_lstm_scan_and_image_only_pdf(self):
