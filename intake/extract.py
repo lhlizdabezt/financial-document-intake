@@ -134,7 +134,7 @@ def currency_code(value):
 def classify(pages):
     candidates = set()
     for page in pages:
-        for line in page.lines[:28]:
+        for line in (*page.lines[:28], *page.ocr_lines[:28]):
             title = fold(line.text.strip())
             for kind, patterns in TITLES.items():
                 if len(title) <= 110 and any(re.search(pattern, title) for pattern in patterns):
@@ -435,8 +435,9 @@ def period_summary(row, source, number_format):
 
 
 def table_statement(tables, number_format, default_currency):
-    fields = {"currency": default_currency, "transactions": [], "periods": []}
+    fields = {"currency": None, "transactions": [], "periods": []}
     issues = []
+    has_currency_label = False
     sheets_with_transactions = set()
     for sheet, rows in tables:
         columns, period_columns = None, None
@@ -448,6 +449,7 @@ def table_statement(tables, number_format, default_currency):
                 if fold(metadata) in aliases and len(row) > 1:
                     value = row[1]
                     if field == "currency":
+                        has_currency_label = True
                         value = currency_code(str(value)) if value is not None else None
                     else:
                         value = parse_amount(value, number_format)
@@ -486,6 +488,8 @@ def table_statement(tables, number_format, default_currency):
                         sheets_with_transactions.add(sheet)
                     else:
                         issues.append(f"Unrecognized transaction at {sheet}, row {index}")
+    if not has_currency_label:
+        fields["currency"] = default_currency
     if len(sheets_with_transactions) > 1:
         issues.append("Multiple sheets contain transactions. Review each statement in a separate workbook.")
     periods = fields["periods"]

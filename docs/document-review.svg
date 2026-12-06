@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 285" role="img" aria-labelledby="title desc">
   <title id="title">Financial document review workflow</title>
-  <desc id="desc">Read local documents, extract and reconcile draft fields, then compare the review report with the original evidence.</desc>
+  <desc id="desc">Read local documents, reconcile draft fields, then check an Excel or JSON report against the original evidence.</desc>
   <rect width="1000" height="285" rx="18" fill="#0c1721"/>
   <g font-family="Arial, sans-serif">
     <text x="36" y="52" font-size="30" font-weight="700" fill="#f2f6fa">Financial document review</text>
@@ -21,7 +21,7 @@
       <text x="382" y="184">VAT and invoice totals</text>
       <text x="382" y="211">Debits, credits, and balances</text>
       <text x="706" y="184">Page and row references</text>
-      <text x="706" y="211">Candidates require review</text>
+      <text x="706" y="211">Excel or JSON review report</text>
     </g>
     <g fill="#89ddc9">
       <path d="M329 174h12v-6l9 9-9 9v-6h-12z"/>

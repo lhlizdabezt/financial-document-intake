@@ -10,12 +10,15 @@ import unittest
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pymupdf
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from PIL import Image, ImageDraw, ImageFont
 
+from intake.__main__ import process_pages
 from intake.extract import parse_amount, parse_date
+from intake.readers import Line, Page
 
 
 INVOICE_XML = """<HDon xmlns="urn:synthetic:invoice"><DLHDon>
@@ -96,6 +99,35 @@ class IntakeTests(unittest.TestCase):
     def read_report(self):
         return json.loads(self.report.read_text(encoding="utf-8"))
 
+    def test_review_workbook_preserves_values_evidence_and_literal_text(self):
+        self.report = self.root / "review.xlsx"
+        (self.input / "invoice.xml").write_text(INVOICE_XML, encoding="utf-8")
+        text_pdf(self.input / "receipt.pdf", RECEIPT_LINES)
+        rows = list(BANK_ROWS)
+        rows[3] = ("2026-11-11", "=1+2\x01", "TEST-REF-A", 108000, None, 192000)
+        write_csv(self.input / "statement.csv", rows)
+        (self.input / "broken.pdf").write_bytes(b"not a PDF")
+        self.assertIn("4 documents, 1 flagged, 1 unreadable",
+                      self.run_intake("--default-currency", "USD", code=2))
+        original = self.report.read_bytes()
+        self.run_intake(code=2)
+        self.assertEqual(self.report.read_bytes(), original)
+
+        workbook = load_workbook(self.report, data_only=False)
+        self.addCleanup(workbook.close)
+        documents = {row[1]: row for row in workbook["Documents"].values if row[0]}
+        self.assertEqual(documents["invoice"][4], "00000012")
+        self.assertEqual(workbook["VAT Groups"]["D2"].value, "8000")
+        transactions = workbook["Bank Transactions"]
+        self.assertEqual(transactions["C2"].value, "=1+2 ")
+        self.assertEqual(transactions["C2"].data_type, "s")
+        self.assertEqual(transactions["E2"].value, "108000")
+        self.assertEqual(transactions["H2"].value, "VND")
+        self.assertEqual(transactions["I2"].value, "CSV, row 4")
+        self.assertEqual(workbook["Proposed Matches"].max_row, 3)
+        self.assertEqual(workbook["Issues"].max_row, 2)
+        self.assertEqual(workbook["Bank Transactions"].freeze_panes, "B2")
+
     def test_numbers_and_dates(self):
         cases = [
             ("1.234.567,50 VND", "vi-VN", Decimal("1234567.50")),
@@ -111,6 +143,22 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(parse_date("Ngày 7 tháng 12 năm 2026"), "2026-12-07")
         self.assertEqual(parse_date("29/02/2024"), "2024-02-29")
         self.assertIsNone(parse_date("29/02/2026"))
+
+    def test_ocr_model_lines_keep_separate_header_fields(self):
+        lines = (
+            "VAT Invoice", "Invoice Number: 00000012", "Series: TEST26", "Date: 2026-11-10",
+            "Seller Tax ID: 1234506789", "Subtotal: 100000", "VAT Amount: 8000", "Total: 108000 VND",
+        )
+        native = tuple(Line(text, ()) for text in lines)
+        geometric = tuple(Line(f"{first} {second}", ()) for first, second in zip(lines[::2], lines[1::2]))
+        page = Page(1, "tesseract-lstm", geometric, native)
+        options = SimpleNamespace(document_kind=None, number_format="vi-VN", default_currency=None)
+        kind, fields, evidence, issues, _ = process_pages((page,), options)
+        self.assertEqual(kind, "invoice")
+        self.assertEqual(fields["invoice_number"], "00000012")
+        self.assertEqual(fields["total"], Decimal("108000"))
+        self.assertEqual(evidence["invoice_number"], {"page": 1, "line": 2, "layout": "tesseract-lines"})
+        self.assertEqual(issues, ["Compare OCR values with source page 1"])
 
     def test_invoice_receipt_and_xlsx_reconcile(self):
         (self.input / "invoice.xml").write_text(INVOICE_XML, encoding="utf-8")

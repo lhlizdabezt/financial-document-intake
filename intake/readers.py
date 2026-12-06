@@ -5,6 +5,7 @@ import io
 import re
 import shutil
 import subprocess
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
@@ -30,6 +31,7 @@ class Word:
     x1: float
     y1: float
     confidence: float | None = None
+    ocr_line: tuple[int, int, int] | None = None
 
     @property
     def middle_y(self):
@@ -47,6 +49,7 @@ class Page:
     number: int
     method: str
     lines: tuple[Line, ...]
+    ocr_lines: tuple[Line, ...] = ()
 
     def median_confidence(self):
         scores = [word.confidence for line in self.lines for word in line.words
@@ -128,7 +131,8 @@ class OCR:
             if row.get("level") != "5" or not (value := (row.get("text") or "").strip()):
                 continue
             left, top, width, height = (int(row[key]) for key in ("left", "top", "width", "height"))
-            words.append(Word(value, left, top, left + width, top + height, float(row["conf"])))
+            line_id = tuple(int(row[key]) for key in ("block_num", "par_num", "line_num"))
+            words.append(Word(value, left, top, left + width, top + height, float(row["conf"]), line_id))
         return words
 
 
@@ -148,13 +152,25 @@ def group_lines(words):
     return tuple(result)
 
 
+def read_ocr_page(number, image, ocr):
+    words = ocr.run(image)
+    regions = defaultdict(list)
+    for word in words:
+        regions[word.ocr_line].append(word)
+    # Geometric rows preserve bank columns. Tesseract's own lines keep titles
+    # and field labels apart when unrelated blocks share the same baseline.
+    native = tuple(Line(" ".join(word.value for word in region), tuple(region)) for region in
+                   sorted(regions.values(), key=lambda group: (group[0].y0, group[0].x0)))
+    return Page(number, "tesseract-lstm", group_lines(words), native)
+
+
 def read_pages(path, ocr):
     if path.suffix.casefold() in IMAGES:
         with Image.open(path) as image:
             pages = []
             for index in range(getattr(image, "n_frames", 1)):
                 image.seek(index)
-                pages.append(Page(index + 1, "tesseract-lstm", group_lines(ocr.run(image))))
+                pages.append(read_ocr_page(index + 1, image, ocr))
             return tuple(pages)
 
     pages = []
@@ -168,7 +184,7 @@ def read_pages(path, ocr):
             if ocr.force_pdf or sum(len(word.value) for word in words) < 30:
                 pixmap = page.get_pixmap(dpi=300, colorspace=pymupdf.csGRAY)
                 image = Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
-                pages.append(Page(index, "tesseract-lstm", group_lines(ocr.run(image))))
+                pages.append(read_ocr_page(index, image, ocr))
             else:
                 pages.append(Page(index, "pdf-text", group_lines(words)))
     return tuple(pages)

@@ -1,8 +1,10 @@
 # Financial Document Intake
 
-A local Python tool for staging purchase invoices, payment evidence, and bank statements for review. It uses Tesseract's long short-term memory (LSTM) model to read scans, deterministic field extraction to build review candidates, and exact decimal arithmetic to check totals and balances. The existing ERP workbook and posting process remain the import authority.
+A local Python tool that stages purchase invoices, payment evidence, and bank statements for review. It uses Tesseract's long short-term memory (LSTM) model to read scans, deterministic field extraction to build review candidates, and exact decimal arithmetic to check totals and balances. Review the results in Excel or consume the JSON report from another local tool.
 
 ![Local document review workflow](docs/document-review.svg)
+
+[Download the synthetic Excel review workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.xlsx) for an example covering an invoice, a payment receipt, and a bank statement.
 
 ## Inputs and outputs
 
@@ -25,18 +27,18 @@ Use one logical document per file. A multi-page PDF or TIFF can contain one logi
    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
    ~~~
 
-2. For images and scanned PDFs, install Tesseract 5 on your PATH. Install English and Vietnamese trained data for the default <code>vie+eng</code> mode. Install <code>osd</code> to enable orientation detection. Use <code>tesseract --list-langs</code> to check the available models. Use the existing local tessdata directory if it already contains the models. [Tesseract installation and model documentation](https://tesseract-ocr.github.io/tessdoc/)
+2. For images and scanned PDFs, install Tesseract 5 on your PATH. Install English and Vietnamese trained data for the default <code>vie+eng</code> mode, or select one installed model with <code>--ocr-language vie</code> or <code>--ocr-language eng</code>. Install <code>osd</code> to enable orientation detection. Use <code>tesseract --list-langs</code> to check the available models. Pass <code>--tessdata-dir</code> if your models are stored elsewhere. [Tesseract installation and model documentation](https://tesseract-ocr.github.io/tessdoc/)
 
-3. Point the command at a single file or an input directory. Pick a fresh report name on a local filesystem that supports hard links, such as NTFS.
+3. Point the command at a single file or an input directory. Use a fresh report name outside the source folder on a local filesystem that supports hard links, such as NTFS.
 
    ~~~powershell
-   .\.venv\Scripts\python.exe -m intake "C:\private\purchase-invoices" --output "C:\private\review\invoices.json" --tessdata-dir "C:\tools\tessdata"
+   .\.venv\Scripts\python.exe -m intake "C:\private\purchase-invoices" --output "C:\private\review\invoices.xlsx" --tessdata-dir "C:\tools\tessdata"
    .\.venv\Scripts\python.exe -m intake "C:\private\statements" --output "C:\private\review\bank.json" --default-currency VND
    ~~~
 
    Use <code>--number-format en-US</code> for US-style monetary strings. If the source contains no currency label, set <code>--default-currency</code> only when the source batch shares that currency. Use <code>--force-pdf-ocr</code> for PDFs with a damaged or partial embedded text layer. Start a separate batch with <code>--rotation 90</code>, <code>180</code>, or <code>270</code> for pages that need a known clockwise rotation. Use <code>--document-kind bank_statement</code> for a batch of known statement pages with unrecognized titles.
 
-4. Review the JSON against the original documents. Resolve all flags and verify invoice identities, VAT groups, transaction directions, balances, and references. Move confirmed values into the existing ERP workflow using the established 33-column import workbook and company-specific posting mappings.
+4. Review the report against the original documents. In Excel, start with **Issues**, then check the document rows, VAT groups, bank transactions, period totals, field evidence, and proposed matches. Source references identify PDF or OCR page and extracted line numbers, or spreadsheet sheet and row numbers. Excel stores amounts as text to preserve exact decimal values and invoice references as text to retain leading zeros. Move confirmed values into the ERP workflow using the existing 33-column import workbook and company-specific posting mappings.
 
 ## Review logic
 
@@ -44,9 +46,9 @@ Use one logical document per file. A multi-page PDF or TIFF can contain one logi
 - **Invoice totals** compare subtotal plus VAT with the stated total. When the XML supplies VAT groups, group amounts are checked against the corresponding invoice totals.
 - **Statement balances** compare the opening balance plus credits minus debits with the closing balance. Running balances and ascending transaction dates are checked when the source layout supplies them.
 - **Supporting records** propose a match when the invoice or transfer reference, amount, and currency agree with a validated candidate in the same batch. Multiple possible matches are shown as ambiguous. Keep related files in one input folder if cross-document proposals are needed.
-- **OCR candidates** remain flagged for comparison with the original page. Median OCR word confidence can help prioritize manual review. Confidence is a model score and does not establish the accuracy of any monetary value.
+- **OCR candidates** remain flagged for comparison with the original page. The tool checks both geometric rows and Tesseract's own text lines so neighboring blocks can remain separate. Median OCR word confidence is a model score that can help prioritize review.
 
-The tool reads local files and starts a local OCR process. The JSON contains extracted financial values, references, source filenames, and hashes. Store it with the original records and keep those files outside version control. The source repository uses synthetic examples and tests.
+The tool reads local files and starts a local OCR process. The reports contain extracted financial values, references, source filenames, and hashes. Store them with the original records and keep those files outside version control. The source repository uses synthetic examples and tests.
 
 ## Common questions
 
@@ -54,7 +56,7 @@ The tool reads local files and starts a local OCR process. The JSON contains ext
 
 **What if a valid payment covers several invoices?** The current match rule handles one exact amount and reference at a time. Review bulk payments, partial payments, refunds, renumbered files, and foreign exchange manually.
 
-**Can I import the JSON into ERP?** The JSON is a draft evidence report. Review it and use the established workbook process for account mappings, voucher numbers, and spreadsheet formatting.
+**Which output should I use?** Choose `.xlsx` for manual review in Excel and `.json` for a local program that consumes structured data. Both are draft evidence reports. Use your established ERP workbook for account mappings, voucher numbers, and import formatting.
 
 **What do the exit codes mean?** Exit 0 means the draft report was saved and files were readable. Exit 1 means saving failed. Exit 2 means invalid invocation or at least one unreadable document. When a report was saved, check its issues regardless of the exit code.
 
@@ -64,4 +66,4 @@ The tool reads local files and starts a local OCR process. The JSON contains ext
 python -m unittest discover -s tests -v
 ~~~
 
-The tests build their own e-invoice XML, receipt PDFs, bank statements, and scan images. They check both statement directions, amounts, date parsing, duplicate handling, safe failure, and candidate matching. The OCR test requires Tesseract and either the English or Vietnamese model. Synthetic test results establish supported behavior for these fixtures. Review coverage on real layouts before using the output in accounting.
+The tests build their own e-invoice XML, receipt PDFs, bank statements, and scan images. They check both statement directions, amounts, date parsing, duplicate handling, safe failure, candidate matching, and spreadsheet round-tripping. The OCR test requires Tesseract and either the English or Vietnamese model. Compare results against the original documents when reviewing a new layout.

@@ -15,6 +15,7 @@ from tempfile import NamedTemporaryFile
 from .extract import (CURRENCY_CODES, bank_document, classify, table_statement,
                       text_document, xml_invoice)
 from .readers import SUPPORTED, TABLES, DocumentReadError, OCR, read_pages, read_tables
+from .workbook import save_workbook
 
 
 def sha256(path):
@@ -106,6 +107,15 @@ def process_pages(pages, options):
     if kind in {"invoice", "supporting_document"}:
         fields, evidence, extra = text_document(pages, kind, options.number_format,
                                                 options.default_currency)
+        if any(page.ocr_lines and page.ocr_lines != page.lines for page in pages):
+            native_pages = tuple(replace(page, lines=page.ocr_lines or page.lines) for page in pages)
+            alternate = text_document(native_pages, kind, options.number_format, options.default_currency)
+            native = (kind, *alternate, sources)
+            if extraction_rank(native) > extraction_rank((kind, fields, evidence, extra, sources)):
+                fields, evidence, extra = alternate
+                for position in evidence.values():
+                    if pages[position["page"] - 1].ocr_lines:
+                        position["layout"] = "tesseract-lines"
         issues.extend(extra)
     elif kind == "bank_statement":
         fields, evidence, extra = bank_document(pages, options.number_format,
@@ -217,14 +227,16 @@ def encode_decimal(value):
 
 
 def save_report(report, output):
-    payload = json.dumps(report, default=encode_decimal, ensure_ascii=False, indent=2) + "\n"
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
-        with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", delete=False,
-                                dir=output.parent, suffix=".tmp") as stream:
+        with NamedTemporaryFile(mode="w+b", delete=False, dir=output.parent, suffix=".tmp") as stream:
             temporary = Path(stream.name)
-            stream.write(payload)
+            if output.suffix.casefold() == ".xlsx":
+                save_workbook(report, stream)
+            else:
+                payload = json.dumps(report, default=encode_decimal, ensure_ascii=False, indent=2) + "\n"
+                stream.write(payload.encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
         # Publish the complete report without replacing an existing file.
@@ -237,7 +249,7 @@ def save_report(report, output):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Document or folder to scan recursively")
-    parser.add_argument("--output", type=Path, required=True, help="New private JSON report")
+    parser.add_argument("--output", type=Path, required=True, help="New private .json or .xlsx report")
     parser.add_argument("--number-format", choices=("vi-VN", "en-US"), default="vi-VN")
     parser.add_argument("--default-currency", choices=sorted(CURRENCY_CODES))
     parser.add_argument("--document-kind", choices=("invoice", "supporting_document", "bank_statement"),
@@ -252,8 +264,8 @@ def main(argv=None):
     source, output = options.source.resolve(), options.output.resolve()
     if not source.exists():
         parser.error("Source path does not exist")
-    if output.suffix.casefold() != ".json":
-        parser.error("Output must be a .json file")
+    if output.suffix.casefold() not in {".json", ".xlsx"}:
+        parser.error("Output must be a .json or .xlsx file")
     if output.exists():
         parser.error("Output already exists. Choose a new file name.")
     if options.ocr_timeout <= 0:
