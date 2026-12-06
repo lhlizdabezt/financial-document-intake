@@ -29,11 +29,14 @@ INVOICE_LABELS = {
     "date": ("invoice date", "issue date", "date", "ngay lap"),
     "seller": ("seller", "supplier", "don vi ban hang", "nguoi ban"),
     "seller_tax_id": ("seller tax id", "seller tax code", "supplier tax id", "ma so thue nguoi ban"),
+    "buyer": ("buyer", "purchaser", "don vi mua hang", "nguoi mua"),
+    "buyer_tax_id": ("buyer tax id", "buyer tax code", "ma so thue nguoi mua"),
     "subtotal": ("subtotal", "total before vat", "total excluding vat", "cong tien hang",
-                 "tong tien chua thue", "tong cong tien hang"),
+                 "tong tien chua thue", "tong cong tien hang", "tong tien hang chua co thue gtgt"),
     "tax": ("vat amount", "tax amount", "total vat", "tien thue gtgt", "tong tien thue gtgt"),
     "total": ("total amount due", "amount due", "total payment", "grand total", "total",
-              "tong cong tien thanh toan", "tong tien thanh toan", "tong tien phai thanh toan", "cong thanh toan"),
+              "tong cong tien thanh toan", "tong tien thanh toan", "tong tien phai thanh toan",
+              "cong thanh toan", "tri gia thanh toan"),
     "currency": ("currency", "don vi tien te"),
 }
 SUPPORT_LABELS = {
@@ -176,9 +179,47 @@ def find_fields(pages, labels):
                 break
     return fields, evidence, issues
 
+def invoice_header_fields(pages, fields, evidence, issues):
+    seller = evidence.get("seller")
+    buyer = evidence.get("buyer")
+    series = evidence.get("series")
+    for page in pages:
+        if (not fields.get("seller_tax_id") and seller and buyer
+                and seller["page"] == buyer["page"] == page.number
+                and seller["line"] < buyer["line"] <= seller["line"] + 14):
+            # Use generic tax labels only inside a seller block with explicit bounds.
+            tax_ids = {}
+            for row in range(seller["line"] + 1, buyer["line"]):
+                value = label_value(page.lines[row - 1].text, ("ma so thue", "mst"))
+                if value and re.fullmatch(r"\d{10}(?:-?\d{3})?", value):
+                    tax_ids.setdefault(value, row)
+            if len(tax_ids) == 1:
+                tax_id, row = next(iter(tax_ids.items()))
+                fields["seller_tax_id"] = tax_id
+                evidence["seller_tax_id"] = {"page": page.number, "line": row}
+            elif tax_ids:
+                issues.append("Conflicting tax IDs in seller block")
+        if (not fields.get("invoice_number") and seller and series
+                and seller["page"] == series["page"] == page.number
+                and series["line"] < seller["line"]):
+            numbers = {}
+            for row in range(max(1, series["line"] - 2), min(series["line"] + 3, seller["line"])):
+                text = fold(page.lines[row - 1].text.strip())
+                if match := re.fullmatch(r"so\s*:\s*([0-9]{1,12})", text):
+                    numbers.setdefault(match[1], row)
+            if len(numbers) == 1:
+                number, row = next(iter(numbers.items()))
+                fields["invoice_number"] = number
+                evidence["invoice_number"] = {"page": page.number, "line": row}
+            elif numbers:
+                issues.append("Conflicting invoice numbers in invoice header")
+
+
 def text_document(pages, kind, number_format, default_currency):
     labels = INVOICE_LABELS if kind == "invoice" else SUPPORT_LABELS
     fields, evidence, issues = find_fields(pages, labels)
+    if kind == "invoice":
+        invoice_header_fields(pages, fields, evidence, issues)
     if "date" not in fields:
         for page in pages:
             for row, line in enumerate(page.lines, 1):

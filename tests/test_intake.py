@@ -16,7 +16,7 @@ import pymupdf
 from openpyxl import Workbook, load_workbook
 from PIL import Image, ImageDraw, ImageFont
 
-from intake.__main__ import process_pages
+from intake.__main__ import candidates, process_pages
 from intake.extract import parse_amount, parse_date
 from intake.readers import Line, Page
 
@@ -99,6 +99,36 @@ class IntakeTests(unittest.TestCase):
     def read_report(self):
         return json.loads(self.report.read_text(encoding="utf-8"))
 
+    def test_ocr_candidates_are_separate_from_conflicting_candidates(self):
+        invoice = {
+            "source": "invoice.png", "kind": "invoice",
+            "methods": [{"method": "tesseract-lstm", "page": 1}],
+            "fields": {"invoice_number": "00000012", "currency": "VND", "total": Decimal("108000")},
+            "issues": ["Compare OCR values with source page 1", "OCR page segmentation fallback used"],
+        }
+        receipt = {
+            "source": "receipt.pdf", "kind": "supporting_document", "methods": [{"method": "pdf-text", "page": 1}],
+            "fields": {"invoice_reference": "12", "transfer_reference": "TEST-REF-A",
+                       "total": Decimal("108000"), "currency": "VND"},
+            "issues": [],
+        }
+        statement = {
+            "source": "statement.png", "kind": "bank_statement",
+            "methods": [{"method": "tesseract-lstm", "page": 1}],
+            "fields": {"currency": "VND", "transactions": [
+                {"reference": "TEST-REF-A", "debit": Decimal("108000"), "evidence": {"page": 1, "line": 5}}
+            ]},
+            "issues": ["Compare OCR values with source page 1"],
+        }
+        records = [invoice, receipt, statement]
+        proposals = candidates(records)
+        self.assertEqual([item["status"] for item in proposals], ["ocr_review_needed", "ocr_review_needed"])
+        self.assertEqual(proposals[1]["targets"], [{"source": "statement.png", "page": 1, "line": 5}])
+        invoice["issues"].append("Subtotal plus VAT differs from total")
+        self.assertEqual([item["matched_by"] for item in candidates(records)], ["transfer_reference"])
+        receipt["issues"].append("Conflicting values for transfer_reference")
+        self.assertEqual(candidates(records), [])
+
     def test_review_workbook_preserves_values_evidence_and_literal_text(self):
         self.report = self.root / "review.xlsx"
         (self.input / "invoice.xml").write_text(INVOICE_XML, encoding="utf-8")
@@ -159,6 +189,33 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(fields["total"], Decimal("108000"))
         self.assertEqual(evidence["invoice_number"], {"page": 1, "line": 2, "layout": "tesseract-lines"})
         self.assertEqual(issues, ["Compare OCR values with source page 1"])
+
+    def test_vietnamese_invoice_header_and_seller_tax_scope(self):
+        lines = [
+            "Hóa đơn giá trị gia tăng", "Ký hiệu: TEST26", "Số: 00000012",
+            "Ngày 11 tháng 11 năm 2026", "Đơn vị bán hàng: Example Supplier",
+            "Mã số thuế (Tax code): 1234506789", "Đơn vị mua hàng: Example Buyer",
+            "Mã số thuế: 1234506780", "Tổng tiền hàng chưa có thuế GTGT: 100.000",
+            "Tiền thuế GTGT: 8.000", "Trị giá thanh toán: 108.000 VND"
+        ]
+        options = SimpleNamespace(document_kind=None, number_format="vi-VN", default_currency=None)
+
+        def parse(header):
+            page = Page(1, "tesseract-lstm", tuple(Line(text, ()) for text in header))
+            return process_pages((page,), options)
+
+        kind, fields, evidence, issues, _ = parse(lines)
+        self.assertEqual(kind, "invoice")
+        self.assertEqual(fields["invoice_number"], "00000012")
+        self.assertEqual(fields["seller_tax_id"], "1234506789")
+        self.assertEqual(evidence["seller_tax_id"], {"page": 1, "line": 6})
+        self.assertEqual(fields["subtotal"] + fields["tax"], fields["total"])
+        self.assertEqual(issues, ["Compare OCR values with source page 1"])
+
+        incomplete = [text for index, text in enumerate(lines) if index != 5]
+        _, fields, _, issues, _ = parse(incomplete)
+        self.assertNotIn("seller_tax_id", fields)
+        self.assertIn("Missing seller tax ID for invoice deduplication", issues)
 
     def test_invoice_receipt_and_xlsx_reconcile(self):
         (self.input / "invoice.xml").write_text(INVOICE_XML, encoding="utf-8")
@@ -249,8 +306,7 @@ class IntakeTests(unittest.TestCase):
             page = doc.new_page(width=width / 3, height=height / 3)
             page.insert_image(page.rect, filename=self.input / "invoice.png")
             doc.save(self.input / "invoice.pdf")
-        self.assertIn("2 documents, 2 flagged, 0 unreadable",
-                      self.run_intake("--ocr-language", language))
+        self.assertIn("2 documents, 2 flagged, 0 unreadable", self.run_intake())
         for record in self.read_report()["documents"]:
             self.assertEqual(record["kind"], "invoice")
             self.assertEqual(record["fields"]["total"], "108000")

@@ -9,9 +9,15 @@ __pycache__/
 *.pdf
 *.tif
 *.tiff
+*.bmp
 *.png
 *.jpg
 *.jpeg
 *.csv
 *.xml
 *.json
+*.ndjson
+*.xlsm
+*.xlsb
+*.zip
+.env

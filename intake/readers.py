@@ -7,6 +7,7 @@ import shutil
 import subprocess
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from statistics import median
 
@@ -59,13 +60,34 @@ class Page:
 
 @dataclass(frozen=True)
 class OCR:
-    language: str
+    language: str | None
     tessdata: Path | None
     force_pdf: bool
     timeout: int
 
     rotation: str = "auto"
     segmentation: str = "11"
+
+    @cached_property
+    def settings(self):
+        executable = shutil.which("tesseract")
+        if not executable:
+            raise DocumentReadError("Tesseract 5 is required to read image pages.")
+        tessdata_options = ["--tessdata-dir", str(self.tessdata)] if self.tessdata else []
+        completed = subprocess.run([executable, *tessdata_options, "--list-langs"],
+                                   capture_output=True, timeout=self.timeout)
+        if completed.returncode:
+            raise DocumentReadError("Tesseract could not list trained data. Check the model directory.")
+        languages = {line.strip() for line in completed.stdout.decode("utf-8", errors="replace").splitlines()[1:]}
+        if self.language:
+            requested = self.language.split("+")
+        else:
+            requested = [language for language in ("vie", "eng") if language in languages]
+        if not requested:
+            raise DocumentReadError("Tesseract needs Vietnamese or English trained data for automatic selection.")
+        if missing := sorted(set(requested) - languages):
+            raise DocumentReadError("Tesseract language data unavailable: " + ", ".join(missing))
+        return executable, tessdata_options, "+".join(requested), "osd" in languages
 
     @staticmethod
     def encode_image(image):
@@ -85,20 +107,17 @@ class OCR:
         return 0
 
     def run(self, image):
-        executable = shutil.which("tesseract")
-        if not executable:
-            raise DocumentReadError("Tesseract 5 is required to read image pages.")
+        executable, tessdata_options, language, has_osd = self.settings
         normalized = ImageOps.autocontrast(ImageOps.grayscale(ImageOps.exif_transpose(image)))
         normalized.thumbnail((3200, 3200), reducing_gap=2)
-        tessdata_options = ["--tessdata-dir", str(self.tessdata)] if self.tessdata else []
         image_bytes = self.encode_image(normalized)
         if self.rotation == "auto":
-            rotation = self.detect_rotation(executable, image_bytes, tessdata_options)
+            rotation = self.detect_rotation(executable, image_bytes, tessdata_options) if has_osd else 0
         else:
             rotation = int(self.rotation)
         if rotation:
             image_bytes = self.encode_image(normalized.rotate(-rotation, expand=True))
-        words = self.recognize(executable, image_bytes, tessdata_options)
+        words = self.recognize(executable, image_bytes, tessdata_options, language)
         scores = [word.confidence for word in words]
         if self.rotation == "auto" and (len(scores) < 10 or median(scores) < 65):
             for angle in (90, 270, 180):
@@ -106,16 +125,16 @@ class OCR:
                     continue
                 alternative = self.recognize(executable,
                                              self.encode_image(normalized.rotate(-angle, expand=True)),
-                                             tessdata_options)
+                                             tessdata_options, language)
                 quality = sum(word.confidence >= 75 for word in words)
                 alternative_quality = sum(word.confidence >= 75 for word in alternative)
                 if alternative_quality > 1.25 * quality + 3:
                     words = alternative
         return words
 
-    def recognize(self, executable, image_bytes, tessdata_options):
+    def recognize(self, executable, image_bytes, tessdata_options, language):
         command = [executable, "stdin", "stdout", "--oem", "1", "--psm", self.segmentation, "--dpi", "300",
-                   "-l", self.language, *tessdata_options, "-c", "tessedit_create_tsv=1"]
+                   "-l", language, *tessdata_options, "-c", "tessedit_create_tsv=1"]
         completed = subprocess.run(command, input=image_bytes, capture_output=True,
                                    timeout=self.timeout)
         stderr = completed.stderr.decode("utf-8", errors="replace")

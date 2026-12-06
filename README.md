@@ -4,7 +4,7 @@ A local Python tool that stages purchase invoices, payment evidence, and bank st
 
 ![Local document review workflow](docs/document-review.svg)
 
-[Download the synthetic Excel review workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.xlsx) for an example covering an invoice, a payment receipt, and a bank statement.
+Download the [synthetic input documents](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-inputs.zip) and [Excel review workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.xlsx) for a worked example covering a scanned invoice, a payment receipt, and a bank statement.
 
 ## Inputs and outputs
 
@@ -27,7 +27,7 @@ Use one logical document per file. A multi-page PDF or TIFF can contain one logi
    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
    ~~~
 
-2. For images and scanned PDFs, install Tesseract 5 on your PATH. Install English and Vietnamese trained data for the default <code>vie+eng</code> mode, or select one installed model with <code>--ocr-language vie</code> or <code>--ocr-language eng</code>. Install <code>osd</code> to enable orientation detection. Use <code>tesseract --list-langs</code> to check the available models. Pass <code>--tessdata-dir</code> if your models are stored elsewhere. [Tesseract installation and model documentation](https://tesseract-ocr.github.io/tessdoc/)
+2. For images and scanned PDFs, install Tesseract 5 on your PATH. The tool uses the installed Vietnamese and English models by default. If both are installed, it uses <code>vie+eng</code>. Select a specific model with <code>--ocr-language vie</code> or <code>--ocr-language eng</code>. Install <code>osd</code> for orientation detection, or use the rotation setting below. Use <code>tesseract --list-langs</code> to check the available models. Pass <code>--tessdata-dir</code> if your models are stored elsewhere. [Tesseract installation and model documentation](https://tesseract-ocr.github.io/tessdoc/)
 
 3. Point the command at a single file or an input directory. Use a fresh report name outside the source folder on a local filesystem that supports hard links, such as NTFS.
 
@@ -40,12 +40,14 @@ Use one logical document per file. A multi-page PDF or TIFF can contain one logi
 
 4. Review the report against the original documents. In Excel, start with **Issues**, then check the document rows, VAT groups, bank transactions, period totals, field evidence, and proposed matches. Source references identify PDF or OCR page and extracted line numbers, or spreadsheet sheet and row numbers. Excel stores amounts as text to preserve exact decimal values and invoice references as text to retain leading zeros. Move confirmed values into the ERP workflow using the existing 33-column import workbook and company-specific posting mappings.
 
+To reproduce the sample workbook, extract `synthetic-inputs.zip` and pass the extracted folder to the same command with a new `.xlsx` output path. The **Proposed Matches** sheet shows one OCR match for the invoice and one structured match for the bank debit.
+
 ## Review logic
 
-- **Invoice identity** uses seller tax ID, series, and invoice number. Repeated source bytes and repeated identities are surfaced for review.
+- **Invoice identity** uses seller tax ID, series, and invoice number. For common Vietnamese layouts, the tool can read an invoice number near its series and distinguish a generic tax code in the seller block from a tax code in the buyer block. Repeated source bytes and repeated identities are surfaced for review.
 - **Invoice totals** compare subtotal plus VAT with the stated total. When the XML supplies VAT groups, group amounts are checked against the corresponding invoice totals.
 - **Statement balances** compare the opening balance plus credits minus debits with the closing balance. Running balances and ascending transaction dates are checked when the source layout supplies them.
-- **Supporting records** propose a match when the invoice or transfer reference, amount, and currency agree with a validated candidate in the same batch. Multiple possible matches are shown as ambiguous. Keep related files in one input folder if cross-document proposals are needed.
+- **Supporting records** propose a match when the invoice or transfer reference, amount, and currency agree with a candidate in the same batch and the records pass the relevant field checks. Matches that rely on OCR are labeled `ocr_review_needed`. Multiple possible matches are shown as ambiguous. Keep related files in one input folder if cross-document proposals are needed.
 - **OCR candidates** remain flagged for comparison with the original page. The tool checks both geometric rows and Tesseract's own text lines so neighboring blocks can remain separate. Median OCR word confidence is a model score that can help prioritize review.
 
 The tool reads local files and starts a local OCR process. The reports contain extracted financial values, references, source filenames, and hashes. Store them with the original records and keep those files outside version control. The source repository uses synthetic examples and tests.

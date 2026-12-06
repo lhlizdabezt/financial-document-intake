@@ -17,6 +17,8 @@ from .extract import (CURRENCY_CODES, bank_document, classify, table_statement,
 from .readers import SUPPORTED, TABLES, DocumentReadError, OCR, read_pages, read_tables
 from .workbook import save_workbook
 
+OCR_FALLBACK_ISSUE = "OCR page segmentation fallback used"
+
 
 def sha256(path):
     with path.open("rb") as stream:
@@ -67,7 +69,7 @@ def process_file(path, options):
         return original
     if extraction_rank(alternative) <= extraction_rank(original):
         return original
-    alternative[3].append("OCR page segmentation fallback used")
+    alternative[3].append(OCR_FALLBACK_ISSUE)
     return alternative
 
 
@@ -97,7 +99,7 @@ def process_pages(pages, options):
         confidence = page.median_confidence()
         source = {"page": page.number, "method": page.method}
         if page.method == "tesseract-lstm":
-            issues.append(f"Compare OCR values with source page {page.number}")
+            issues.append(ocr_review_issue(page.number))
             source["median_word_confidence"] = confidence
         if not page.lines:
             issues.append(f"No text extracted from page {page.number}")
@@ -124,22 +126,38 @@ def process_pages(pages, options):
     return kind, fields, evidence, issues, sources
 
 
+def ocr_review_issue(page):
+    return f"Compare OCR values with source page {page}"
+
+
 def candidates(records):
     invoices, transfers = defaultdict(list), defaultdict(list)
+    eligible = []
+    ocr_sources = set()
     for record in records:
+        ocr_pages = [method["page"] for method in record["methods"]
+                     if method["method"] == "tesseract-lstm"]
+        review_only = {ocr_review_issue(page) for page in ocr_pages}
+        if ocr_pages:
+            review_only.add(OCR_FALLBACK_ISSUE)
+            ocr_sources.add(record["source"])
+        if not set(record["issues"]) - review_only:
+            eligible.append(record)
+
+    for record in eligible:
         fields = record["fields"]
-        if record["kind"] == "invoice" and not record["issues"]:
-            key = (reference_number(fields.get("invoice_number")),
-                   fields.get("total"), fields.get("currency"))
+        reference = reference_number(fields.get("invoice_number"))
+        if record["kind"] == "invoice" and reference:
+            key = reference, fields.get("total"), fields.get("currency")
             invoices[key].append(record["source"])
-        if record["kind"] == "bank_statement" and fields.get("currency") and not record["issues"]:
+        if record["kind"] == "bank_statement" and fields.get("currency"):
             for row in fields.get("transactions", []):
                 if row["reference"] and row["debit"]:
                     key = row["reference"].strip().upper(), row["debit"], fields["currency"]
                     transfers[key].append({"source": record["source"], **row["evidence"]})
 
     proposals = []
-    for record in records:
+    for record in eligible:
         if record["kind"] != "supporting_document":
             continue
         fields = record["fields"]
@@ -153,10 +171,17 @@ def candidates(records):
             ("transfer_reference", transfers.get((transfer, amount, currency), []))
         ]
         for by, found in matches:
-            if found:
-                proposals.append({"source": record["source"], "matched_by": by,
-                                  "status": "unique_candidate" if len(found) == 1 else "ambiguous",
-                                  "targets": found})
+            if not found:
+                continue
+            source = record["source"]
+            target = found[0]["source"] if isinstance(found[0], dict) else found[0]
+            if len(found) > 1:
+                status = "ambiguous"
+            elif source in ocr_sources or target in ocr_sources:
+                status = "ocr_review_needed"
+            else:
+                status = "unique_candidate"
+            proposals.append({"source": source, "matched_by": by, "status": status, "targets": found})
     return proposals
 
 
@@ -254,12 +279,12 @@ def main(argv=None):
     parser.add_argument("--default-currency", choices=sorted(CURRENCY_CODES))
     parser.add_argument("--document-kind", choices=("invoice", "supporting_document", "bank_statement"),
                         help="Optional classification override for a batch of PDFs or images")
-    parser.add_argument("--ocr-language", default="vie+eng")
+    parser.add_argument("--ocr-language", help="Tesseract language or combination. Defaults to installed Vietnamese and English models.")
     parser.add_argument("--tessdata-dir", type=Path)
     parser.add_argument("--force-pdf-ocr", action="store_true")
     parser.add_argument("--rotation", choices=("auto", "0", "90", "180", "270"), default="auto",
                         help="Clockwise scan rotation in degrees, or Tesseract auto orientation")
-    parser.add_argument("--ocr-timeout", type=int, default=90, help="Seconds per scanned page")
+    parser.add_argument("--ocr-timeout", type=int, default=90, help="Time limit in seconds for each Tesseract call")
     options = parser.parse_args(argv)
     source, output = options.source.resolve(), options.output.resolve()
     if not source.exists():
