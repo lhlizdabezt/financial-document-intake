@@ -11,14 +11,15 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pymupdf
 from openpyxl import Workbook, load_workbook
 from PIL import Image, ImageDraw, ImageFont
 
-from intake.__main__ import candidates, process_pages
+from intake.__main__ import candidates, process_file, process_pages
 from intake.extract import parse_amount, parse_date
-from intake.readers import Line, Page
+from intake.readers import Line, OCR, Page
 
 
 INVOICE_XML = """<HDon xmlns="urn:synthetic:invoice"><DLHDon>
@@ -103,6 +104,26 @@ class IntakeTests(unittest.TestCase):
 
     def read_report(self):
         return json.loads(self.report.read_text(encoding="utf-8"))
+
+    def test_ocr_fallback_prefers_reconciled_statement_over_extra_rows(self):
+        rows = [{"debit": Decimal(100)}, {"credit": Decimal(20)}]
+        fields = {"currency": "VND", "opening_balance": Decimal(400),
+                  "closing_balance": Decimal(320)}
+        methods = [{"method": "tesseract-lstm", "page": 1}]
+        review = "Compare OCR values with source page 1"
+        initial = ("bank_statement", {**fields, "transactions": [*rows, {"debit": Decimal(20)}]},
+                   {}, [review, "Opening balance plus credits minus debits differs from closing balance"], methods)
+        reconciled = ("bank_statement", {**fields, "transactions": rows}, {}, [review], methods)
+        options = SimpleNamespace(ocr=OCR(None, None, False, 90))
+
+        with patch("intake.__main__.read_pages") as reader, patch(
+            "intake.__main__.process_pages", side_effect=[initial, reconciled]
+        ):
+            _, result, _, issues, _ = process_file(self.input / "statement.png", options)
+
+        self.assertEqual(reader.call_count, 2)
+        self.assertEqual(result["transactions"], rows)
+        self.assertEqual(issues, [review, "OCR page segmentation fallback used"])
 
     def test_ocr_candidates_are_separate_from_conflicting_candidates(self):
         invoice = {

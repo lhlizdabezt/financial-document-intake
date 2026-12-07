@@ -18,6 +18,7 @@ from .readers import SUPPORTED, TABLES, DocumentReadError, OCR, read_pages, read
 from .workbook import save_workbook
 
 OCR_FALLBACK_ISSUE = "OCR page segmentation fallback used"
+OCR_REVIEW_PREFIX = "Compare OCR values with source page "
 
 
 def sha256(path):
@@ -62,7 +63,7 @@ def process_file(path, options):
     fallback_modes = ("3", "6") if kind == "bank_statement" else ("3",)
     original = result
     for mode in fallback_modes:
-        if kind != "unknown" and all(issue.startswith("Compare OCR") for issue in issues):
+        if kind != "unknown" and all(issue.startswith(OCR_REVIEW_PREFIX) for issue in issues):
             break
         try:
             pages = read_pages(path, replace(options.ocr, segmentation=mode))
@@ -79,8 +80,9 @@ def process_file(path, options):
 
 def extraction_rank(result):
     kind, fields, _, issues, _ = result
+    validation_issues = sum(not issue.startswith(OCR_REVIEW_PREFIX) for issue in issues)
     if kind == "unknown":
-        return 0, 0, -len(issues)
+        return 0, False, 0, -validation_issues
     if kind == "bank_statement":
         count = len(fields["transactions"])
         required = ("opening_balance", "closing_balance", "currency")
@@ -90,7 +92,10 @@ def extraction_rank(result):
     else:
         count = 0
         required = ("date", "total", "currency", "document_reference", "transfer_reference")
-    return 1, count + sum(fields.get(name) is not None for name in required), -len(issues)
+    # Extra rows can be OCR artifacts. Prefer candidates that pass the field,
+    # totals, and balance checks before using extraction completeness.
+    completeness = count + sum(fields.get(name) is not None for name in required)
+    return 1, validation_issues == 0, completeness, -validation_issues
 
 
 def process_pages(pages, options):
@@ -131,7 +136,7 @@ def process_pages(pages, options):
 
 
 def ocr_review_issue(page):
-    return f"Compare OCR values with source page {page}"
+    return f"{OCR_REVIEW_PREFIX}{page}"
 
 
 def candidates(records):
