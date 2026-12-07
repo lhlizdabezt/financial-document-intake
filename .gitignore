@@ -21,3 +21,8 @@ __pycache__/
 *.xlsb
 *.zip
 .env
+
+# Public fixtures generated from fictional records.
+!/docs/synthetic-invoice.png
+!/docs/synthetic-receipt.png
+!/docs/synthetic-statement.png

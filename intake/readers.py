@@ -51,6 +51,7 @@ class Page:
     method: str
     lines: tuple[Line, ...]
     ocr_lines: tuple[Line, ...] = ()
+    has_large_image: bool = False
 
     def median_confidence(self):
         scores = [word.confidence for line in self.lines for word in line.words
@@ -67,6 +68,7 @@ class OCR:
 
     rotation: str = "auto"
     segmentation: str = "11"
+    retry_pdf_image: bool = False
 
     @cached_property
     def settings(self):
@@ -199,13 +201,23 @@ def read_pages(path, ocr):
         for index, page in enumerate(document, 1):
             words = [Word(value, left, top, right, bottom)
                      for left, top, right, bottom, value, *_ in page.get_text("words")]
-            # Use OCR when a page has too little embedded text to describe the document.
-            if ocr.force_pdf or sum(len(word.value) for word in words) < 30:
+            enough_text = sum(len(word.value) for word in words) >= 30
+            has_large_image = False
+            if enough_text and not ocr.force_pdf:
+                # A large image can hold fields missing from an otherwise readable text layer.
+                unrotated = page.rect * page.derotation_matrix
+                half_page = unrotated.get_area() / 2
+                has_large_image = any(
+                    (pymupdf.Rect(image["bbox"]) & unrotated).get_area() >= half_page
+                    for image in page.get_image_info()
+                )
+            if ocr.force_pdf or not enough_text or (ocr.retry_pdf_image and has_large_image):
                 pixmap = page.get_pixmap(dpi=300, colorspace=pymupdf.csGRAY)
                 image = Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
                 pages.append(read_ocr_page(index, image, ocr))
             else:
-                pages.append(Page(index, "pdf-text", group_lines(words)))
+                pages.append(Page(index, "pdf-text", group_lines(words),
+                                  has_large_image=has_large_image))
     return tuple(pages)
 
 

@@ -18,6 +18,7 @@ from .readers import SUPPORTED, TABLES, DocumentReadError, OCR, read_pages, read
 from .workbook import save_workbook
 
 OCR_FALLBACK_ISSUE = "OCR page segmentation fallback used"
+PDF_IMAGE_FALLBACK_ISSUE = "PDF page image used for OCR fallback"
 OCR_REVIEW_PREFIX = "Compare OCR values with source page "
 
 
@@ -56,24 +57,31 @@ def process_file(path, options):
                                                   options.default_currency)
         return "bank_statement", fields, evidence, issues, [{"method": "structured-table"}]
 
-    result = process_pages(read_pages(path, options.ocr), options)
+    pages = read_pages(path, options.ocr)
+    result = process_pages(pages, options)
     kind, _, _, issues, methods = result
-    if not any(source["method"] == "tesseract-lstm" for source in methods):
+    retry_pdf_image = any(page.has_large_image for page in pages)
+    if not retry_pdf_image and not any(source["method"] == "tesseract-lstm" for source in methods):
         return result
-    fallback_modes = ("3", "6") if kind == "bank_statement" else ("3",)
-    original = result
+
+    fallback_modes = ("3", "6") if kind in {"bank_statement", "unknown"} else ("3",)
+    if retry_pdf_image:
+        fallback_modes = (options.ocr.segmentation, *fallback_modes)
+    selected = options.ocr
     for mode in fallback_modes:
         if kind != "unknown" and all(issue.startswith(OCR_REVIEW_PREFIX) for issue in issues):
             break
+        attempt = replace(options.ocr, segmentation=mode, retry_pdf_image=retry_pdf_image)
         try:
-            pages = read_pages(path, replace(options.ocr, segmentation=mode))
-            alternative = process_pages(pages, options)
+            alternative = process_pages(read_pages(path, attempt), options)
         except (DocumentReadError, subprocess.TimeoutExpired):
             continue
         if extraction_rank(alternative) > extraction_rank(result):
-            result = alternative
+            result, selected = alternative, attempt
             kind, _, _, issues, _ = result
-    if result is not original:
+    if selected.retry_pdf_image:
+        issues.append(PDF_IMAGE_FALLBACK_ISSUE)
+    if selected.segmentation != options.ocr.segmentation:
         issues.append(OCR_FALLBACK_ISSUE)
     return result
 
@@ -148,7 +156,7 @@ def candidates(records):
                      if method["method"] == "tesseract-lstm"]
         review_only = {ocr_review_issue(page) for page in ocr_pages}
         if ocr_pages:
-            review_only.add(OCR_FALLBACK_ISSUE)
+            review_only.update({OCR_FALLBACK_ISSUE, PDF_IMAGE_FALLBACK_ISSUE})
             ocr_sources.add(record["source"])
         if not set(record["issues"]) - review_only:
             eligible.append(record)

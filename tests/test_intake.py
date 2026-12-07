@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from intake.__main__ import candidates, process_file, process_pages
 from intake.extract import parse_amount, parse_date
-from intake.readers import Line, OCR, Page
+from intake.readers import DocumentReadError, Line, OCR, Page
 
 
 INVOICE_XML = """<HDon xmlns="urn:synthetic:invoice"><DLHDon>
@@ -82,6 +82,16 @@ def rasterize_first_page(pdf, image):
         doc[0].get_pixmap(dpi=300).save(image)
 
 
+def pdf_with_partial_text(original, output, title):
+    with pymupdf.open(original) as source, pymupdf.open() as destination:
+        original_page = source[0]
+        page = destination.new_page(width=original_page.rect.width, height=original_page.rect.height)
+        # Keep just enough embedded text to make the default PDF reader use it.
+        page.insert_image(page.rect, pixmap=original_page.get_pixmap(dpi=300))
+        page.insert_text((36, 36), f"{title} - synthetic partial text layer", render_mode=3)
+        destination.save(output)
+
+
 def write_csv(path, rows):
     with path.open("w", encoding="utf-8", newline="") as stream:
         csv.writer(stream).writerows(rows)
@@ -125,6 +135,19 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(reader.call_count, 2)
         self.assertEqual(result["transactions"], rows)
         self.assertEqual(issues, [review, "OCR page segmentation fallback used"])
+
+    def test_pdf_image_retry_unavailable_preserves_native_result(self):
+        page = Page(1, "pdf-text", (Line("VAT Invoice", ()),), has_large_image=True)
+        options = SimpleNamespace(document_kind=None, number_format="vi-VN", default_currency=None,
+                                  ocr=OCR(None, None, False, 90))
+        with patch("intake.__main__.read_pages", side_effect=[
+            (page,), DocumentReadError("No model"), DocumentReadError("No model")
+        ]):
+            kind, fields, _, issues, methods = process_file(self.input / "invoice.pdf", options)
+        self.assertEqual(kind, "invoice")
+        self.assertNotIn("total", fields)
+        self.assertIn("Missing or invalid total", issues)
+        self.assertEqual(methods, [{"page": 1, "method": "pdf-text"}])
 
     def test_ocr_candidates_are_separate_from_conflicting_candidates(self):
         invoice = {
@@ -357,6 +380,40 @@ class IntakeTests(unittest.TestCase):
             "source": "receipt.png", "matched_by": "transfer_reference", "status": "ocr_review_needed",
             "targets": [{"source": "statement.png", "page": 1, "line": 5}],
         }])
+
+    @unittest.skipUnless(shutil.which("tesseract"), "Tesseract executable unavailable")
+    def test_partial_pdf_layers_recover_invoice_receipt_and_statement(self):
+        langs = subprocess.check_output(["tesseract", "--list-langs"], encoding="utf-8").splitlines()
+        language = next((name for name in ("eng", "vie") if name in langs), None)
+        if language is None:
+            self.skipTest("Tesseract needs eng or vie trained data")
+        invoice, receipt, statement = (self.root / f"{name}.pdf"
+                                      for name in ("invoice", "receipt", "statement"))
+        text_pdf(invoice, [
+            "VAT Invoice", "Invoice Number: 00000012", "Series: TEST26", "Date: 2026-11-10",
+            "Seller Tax ID: 0000000000", "Subtotal: 100000", "VAT Amount: 8000", "Total: 108000 VND",
+        ])
+        text_pdf(receipt, RECEIPT_LINES)
+        bank_pdf(statement)
+        for path, title in [(invoice, "VAT Invoice"), (receipt, "Payment Receipt"),
+                            (statement, "Bank Statement")]:
+            pdf_with_partial_text(path, self.input / path.name, title)
+
+        self.assertIn("3 documents, 3 flagged, 0 unreadable",
+                      self.run_intake("--ocr-language", language))
+        report = self.read_report()
+        records = {record["kind"]: record for record in report["documents"]}
+        self.assertEqual(records["invoice"]["fields"]["invoice_number"], "00000012")
+        self.assertEqual(records["invoice"]["fields"]["total"], "108000")
+        self.assertEqual(records["supporting_document"]["fields"]["total"], "108000")
+        self.assertEqual(records["bank_statement"]["fields"]["closing_balance"], "202000")
+        for record in records.values():
+            self.assertIn("PDF page image used for OCR fallback", record["issues"])
+            self.assertEqual(record["methods"][0]["method"], "tesseract-lstm")
+        self.assertEqual([match["matched_by"] for match in report["proposed_matches"]],
+                         ["invoice_reference", "transfer_reference"])
+        self.assertEqual(set(match["status"] for match in report["proposed_matches"]),
+                         {"ocr_review_needed"})
 
     @unittest.skipUnless(shutil.which("tesseract"), "Tesseract executable unavailable")
     def test_lstm_scan_and_image_only_pdf(self):
