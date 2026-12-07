@@ -406,11 +406,29 @@ def bank_row(values, evidence, number_format):
             **amounts, "evidence": evidence, "invalid_amounts": invalid}
 
 
+def record_amount_currencies(found, values, names):
+    for name in names:
+        value = values.get(name)
+        if isinstance(value, str):
+            found.update(currency_codes(value))
+
+
+def check_statement_currency(fields, found, issues):
+    if fields["currency"]:
+        found.add(fields["currency"])
+    if len(found) > 1:
+        fields["currency"] = None
+        issues.append("Conflicting currency codes in statement amounts")
+
+
 def bank_document(pages, number_format, default_currency):
     fields, evidence, issues = find_fields(pages, STATEMENT_LABELS)
     raw_currency = fields.get("currency")
     fields["currency"] = currency_code(raw_currency) if raw_currency else default_currency
-    for name in ("opening_balance", "closing_balance"):
+    balance_fields = ("opening_balance", "closing_balance")
+    monetary_currencies = set()
+    record_amount_currencies(monetary_currencies, fields, balance_fields)
+    for name in balance_fields:
         fields[name] = parse_amount(fields.get(name), number_format)
     rows = []
     for page in pages:
@@ -435,10 +453,12 @@ def bank_document(pages, number_format, default_currency):
             values = {column[0]: " ".join(cell) for column, cell in zip(columns, cells)}
             row = bank_row(values, {"page": page.number, "line": index}, number_format)
             if row is not None:
+                record_amount_currencies(monetary_currencies, values, ("debit", "credit", "balance"))
                 rows.append(row)
             else:
                 issues.append(f"Ambiguous transaction layout at page {page.number}, line {index}")
     fields["transactions"] = rows
+    check_statement_currency(fields, monetary_currencies, issues)
     issues.extend(bank_checks(fields))
     return fields, evidence, issues
 
@@ -490,6 +510,7 @@ def period_summary(row, source, number_format):
 def table_statement(tables, number_format, default_currency):
     fields = {"currency": None, "transactions": [], "periods": []}
     issues = []
+    monetary_currencies = set()
     has_currency_label = False
     sheets_with_transactions = set()
     for sheet, rows in tables:
@@ -505,6 +526,8 @@ def table_statement(tables, number_format, default_currency):
                         has_currency_label = True
                         value = currency_code(str(value)) if value is not None else None
                     else:
+                        if isinstance(value, str):
+                            monetary_currencies.update(currency_codes(value))
                         value = parse_amount(value, number_format)
                     if value is None:
                         issues.append(f"Unrecognized {field} at {sheet}, row {index}")
@@ -525,6 +548,9 @@ def table_statement(tables, number_format, default_currency):
                     if "start_date" in values and "end_date" in values:
                         source = {"sheet": sheet, "row": index}
                         if period := period_summary(values, source, number_format):
+                            record_amount_currencies(monetary_currencies, values,
+                                                     ("opening_balance", "closing_balance",
+                                                      "total_credit", "total_debit"))
                             fields["periods"].append(period)
                         elif any(isinstance(values[label], date) for label in ("start_date", "end_date")):
                             issues.append(f"Incomplete reconciliation period at {sheet}, row {index}")
@@ -537,12 +563,14 @@ def table_statement(tables, number_format, default_currency):
                     values = {column: cell for column, cell in zip(columns, row) if column}
                     item = bank_row(values, {"sheet": sheet, "row": index}, number_format)
                     if item:
+                        record_amount_currencies(monetary_currencies, values, ("debit", "credit", "balance"))
                         fields["transactions"].append(item)
                         sheets_with_transactions.add(sheet)
                     else:
                         issues.append(f"Unrecognized transaction at {sheet}, row {index}")
     if not has_currency_label:
         fields["currency"] = default_currency
+    check_statement_currency(fields, monetary_currencies, issues)
     if len(sheets_with_transactions) > 1:
         issues.append("Multiple sheets contain transactions. Review each statement in a separate workbook.")
     periods = fields["periods"]

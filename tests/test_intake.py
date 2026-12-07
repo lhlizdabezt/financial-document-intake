@@ -62,12 +62,13 @@ def text_pdf(path, lines):
         doc.save(path)
 
 
-def bank_pdf(path):
+def bank_pdf(path, debit=BANK_ROWS[3][3]):
     with pymupdf.open() as doc:
         page = doc.new_page(width=700, height=400)
         records = [
             ("Bank Statement",), ("Currency: VND",), ("Opening Balance: 300.000",),
-            BANK_ROWS[2], BANK_ROWS[3], BANK_ROWS[4], ("Closing Balance: 202.000",)
+            BANK_ROWS[2], (*BANK_ROWS[3][:3], debit, *BANK_ROWS[3][4:]),
+            BANK_ROWS[4], ("Closing Balance: 202.000",)
         ]
         for index, row in enumerate(records, 1):
             for left, value in zip((30, 150, 295, 425, 510, 600), row):
@@ -298,6 +299,21 @@ class IntakeTests(unittest.TestCase):
         receipt = next(record for record in report["documents"] if record["kind"] == "supporting_document")
         self.assertIn("Conflicting currency codes in document fields", receipt["issues"])
         self.assertIsNone(receipt["fields"]["currency"])
+        self.assertEqual(report["proposed_matches"], [])
+
+    def test_conflicting_bank_amount_currency_keeps_payment_out_of_proposals(self):
+        text_pdf(self.input / "receipt.pdf", RECEIPT_LINES)
+        bank_pdf(self.input / "statement.pdf", debit="108000 USD")
+        write_csv(self.input / "statement.csv", [*BANK_ROWS[:3],
+                  (*BANK_ROWS[3][:3], "108000 USD", *BANK_ROWS[3][4:]), *BANK_ROWS[4:]])
+        self.assertIn("3 documents, 2 flagged, 0 unreadable", self.run_intake())
+        report = self.read_report()
+        statements = [record for record in report["documents"] if record["kind"] == "bank_statement"]
+        self.assertEqual(len(statements), 2)
+        for record in statements:
+            self.assertIn("Conflicting currency codes in statement amounts", record["issues"])
+            self.assertIsNone(record["fields"]["currency"])
+            self.assertEqual(record["fields"]["transactions"][0]["debit"], "108000")
         self.assertEqual(report["proposed_matches"], [])
 
     def test_duplicates_and_incorrect_statement_balance(self):
