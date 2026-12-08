@@ -174,6 +174,7 @@ def candidates(records):
                     transfers[key].append({"source": record["source"], **row["evidence"]})
 
     proposals = []
+    proposals_by_reference = defaultdict(list)
     for record in eligible:
         if record["kind"] != "supporting_document":
             continue
@@ -183,11 +184,12 @@ def candidates(records):
             continue
         invoice = reference_number(fields.get("invoice_reference"))
         transfer = str(fields.get("transfer_reference") or "").strip().upper()
-        matches = [
-            ("invoice_reference", invoices.get((invoice, amount, currency), [])),
-            ("transfer_reference", transfers.get((transfer, amount, currency), []))
-        ]
-        for by, found in matches:
+        for by, reference, index in (
+            ("invoice_reference", invoice, invoices),
+            ("transfer_reference", transfer, transfers),
+        ):
+            key = reference, amount, currency
+            found = index.get(key)
             if not found:
                 continue
             source = record["source"]
@@ -198,7 +200,13 @@ def candidates(records):
                 status = "ocr_review_needed"
             else:
                 status = "unique_candidate"
-            proposals.append({"source": source, "matched_by": by, "status": status, "targets": found})
+            proposal = {"source": source, "matched_by": by, "status": status, "targets": found}
+            proposals.append(proposal)
+            proposals_by_reference[by, key].append(proposal)
+    for related in proposals_by_reference.values():
+        if len(related) > 1:
+            for proposal in related:
+                proposal["status"] = "ambiguous"
     return proposals
 
 

@@ -179,6 +179,28 @@ class IntakeTests(unittest.TestCase):
         receipt["issues"].append("Conflicting values for transfer_reference")
         self.assertEqual(candidates(records), [])
 
+    def test_supporting_documents_sharing_a_match_are_ambiguous(self):
+        (self.input / "invoice.xml").write_text(INVOICE_XML, encoding="utf-8")
+        text_pdf(self.input / "receipt.pdf", RECEIPT_LINES)
+        second_receipt = [
+            line.replace("TEST-REC-001", "TEST-REC-002") for line in RECEIPT_LINES
+        ]
+        text_pdf(self.input / "receipt-copy.pdf", second_receipt)
+        write_csv(self.input / "statement.csv", BANK_ROWS)
+
+        self.run_intake()
+
+        proposals = self.read_report()["proposed_matches"]
+        self.assertEqual(
+            {(proposal["source"], proposal["matched_by"], proposal["status"]) for proposal in proposals},
+            {(source, basis, "ambiguous")
+             for source in ("receipt.pdf", "receipt-copy.pdf")
+             for basis in ("invoice_reference", "transfer_reference")},
+        )
+        bank_matches = [proposal for proposal in proposals if proposal["matched_by"] == "transfer_reference"]
+        self.assertTrue(all(proposal["targets"] == [{"source": "statement.csv", "sheet": "CSV", "row": 4}]
+                            for proposal in bank_matches))
+
     def test_review_workbook_preserves_values_evidence_and_literal_text(self):
         self.report = self.root / "review.xlsx"
         (self.input / "invoice.xml").write_text(INVOICE_XML, encoding="utf-8")
