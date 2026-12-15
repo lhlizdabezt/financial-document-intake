@@ -54,11 +54,45 @@ class Page:
     lines: tuple[Line, ...]
     ocr_lines: tuple[Line, ...] = ()
     has_large_image: bool = False
+    deskew_degrees_ccw: float = 0.0
 
     def median_confidence(self):
         scores = [word.confidence for line in self.lines for word in line.words
                   if word.confidence is not None]
         return round(median(scores), 1) if scores else None
+
+
+def deskew_angle(grayscale):
+    """Estimate a small counterclockwise correction on a reduced copy of the page."""
+    sample = grayscale.copy()
+    sample.thumbnail((900, 900), Image.Resampling.LANCZOS)
+    width, height = sample.size
+    if min(width, height) < 100:
+        return 0.0
+    # Ignore scanner shadows along the edges. Use white ink on a black background
+    # so the per-row mean estimates the proportion of ink on that row.
+    x, y = width // 30, height // 30
+    ink = sample.crop((x, y, width - x, height - y)).point([255] * 175 + [0] * 81)
+    coverage = ink.histogram()[255] / (ink.width * ink.height)
+    if not 0.001 <= coverage <= 0.32:
+        return 0.0
+
+    def score(tenths):
+        # Lines of type have sharper changes in ink density between adjacent
+        # rows when horizontal. Account for the changing canvas width.
+        frame = ink.rotate(tenths / 10, expand=True, fillcolor=0) if tenths else ink
+        rows = frame.resize((1, frame.height), Image.Resampling.BOX).tobytes()
+        return sum((a - b) ** 2 for a, b in zip(rows, rows[1:])) * frame.width ** 2
+
+    coarse = {angle: score(angle) for angle in range(-55, 56, 5)}
+    peak = max(coarse, key=coarse.get)
+    fine = {angle: score(angle) for angle in range(peak - 4, peak + 5)}
+    best = max(fine, key=fine.get)
+    # Skip flat peaks, nearly level pages and estimates beyond the search range.
+    if (not 4 <= abs(best) <= 50 or fine[best] <= 1.15 * coarse[0]
+            or fine[best] <= 1.5 * sum(coarse.values()) / len(coarse)):
+        return 0.0
+    return best / 10
 
 
 @dataclass(frozen=True)
@@ -71,6 +105,7 @@ class OCR:
     rotation: str = "auto"
     segmentation: str = "11"
     retry_pdf_image: bool = False
+    deskew: bool = True
 
     @cached_property
     def settings(self):
@@ -119,22 +154,27 @@ class OCR:
             rotation = self.detect_rotation(executable, image_bytes, tessdata_options) if has_osd else 0
         else:
             rotation = int(self.rotation)
-        if rotation:
-            image_bytes = self.encode_image(normalized.rotate(-rotation, expand=True))
-        words = self.recognize(executable, image_bytes, tessdata_options, language)
+
+        def recognize_at(angle):
+            page = normalized.rotate(-angle, expand=True) if angle else normalized
+            correction = deskew_angle(page) if self.deskew else 0.0
+            if correction:
+                page = page.rotate(correction, Image.Resampling.BICUBIC, expand=True, fillcolor=255)
+            data = image_bytes if page is normalized else self.encode_image(page)
+            return self.recognize(executable, data, tessdata_options, language), correction
+
+        words, correction = recognize_at(rotation)
         scores = [word.confidence for word in words]
         if self.rotation == "auto" and (len(scores) < 10 or median(scores) < 65):
-            for angle in (90, 270, 180):
+            for angle in (0, 90, 270, 180):
                 if angle == rotation:
                     continue
-                alternative = self.recognize(executable,
-                                             self.encode_image(normalized.rotate(-angle, expand=True)),
-                                             tessdata_options, language)
+                alternative, angle_correction = recognize_at(angle)
                 quality = sum(word.confidence >= 75 for word in words)
                 alternative_quality = sum(word.confidence >= 75 for word in alternative)
                 if alternative_quality > 1.25 * quality + 3:
-                    words = alternative
-        return words
+                    words, correction = alternative, angle_correction
+        return words, correction
 
     def recognize(self, executable, image_bytes, tessdata_options, language):
         command = [executable, "stdin", "stdout", "--oem", "1", "--psm", self.segmentation, "--dpi", "300",
@@ -176,7 +216,7 @@ def group_lines(words):
 
 
 def read_ocr_page(number, image, ocr):
-    words = ocr.run(image)
+    words, correction = ocr.run(image)
     regions = defaultdict(list)
     for word in words:
         regions[word.ocr_line].append(word)
@@ -184,7 +224,7 @@ def read_ocr_page(number, image, ocr):
     # and field labels apart when unrelated blocks share the same baseline.
     native = tuple(Line(" ".join(word.value for word in region), tuple(region)) for region in
                    sorted(regions.values(), key=lambda group: (group[0].y0, group[0].x0)))
-    return Page(number, "tesseract-lstm", group_lines(words), native)
+    return Page(number, "tesseract-lstm", group_lines(words), native, deskew_degrees_ccw=correction)
 
 
 def read_pages(path, ocr):

@@ -20,8 +20,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from intake.__main__ import candidates, process_file, process_pages, reconcile
 from intake.extract import currency_codes, parse_amount, parse_date
-from intake.readers import DocumentReadError, Line, OCR, Page, Word, statement_delimiter
-from intake.workbook import save_workbook
+from intake.readers import DocumentReadError, Line, OCR, Page, Word, deskew_angle, statement_delimiter
+from intake.workbook import describe_method, save_workbook
 
 
 INVOICE_XML = """<HDon xmlns="urn:synthetic:invoice"><DLHDon>
@@ -126,6 +126,82 @@ class IntakeTests(unittest.TestCase):
 
     def read_report(self):
         return json.loads(self.report.read_text(encoding="utf-8"))
+
+    def test_deskew_estimate_preserves_level_sparse_and_dark_pages(self):
+        for size, value in [((1100, 500), 255), ((1100, 500), 0), ((90, 80), 255)]:
+            self.assertEqual(deskew_angle(Image.new("L", size, value)), 0)
+        page = Image.new("L", (1100, 500), 255)
+        draw = ImageDraw.Draw(page)
+        draw.rectangle((135, 155, 140, 160), fill=0)
+        self.assertEqual(deskew_angle(page), 0)
+        for row, text in enumerate(RECEIPT_LINES):
+            draw.text((55, 40 + row * 65), text, font=ImageFont.load_default(size=36), fill=0)
+        self.assertEqual(deskew_angle(page), 0)
+        for degrees in (-3.0, 2.5):
+            tilted = page.rotate(degrees, Image.Resampling.BICUBIC, expand=True, fillcolor=255)
+            self.assertAlmostEqual(deskew_angle(tilted), -degrees, delta=0.3)
+
+    def test_deskew_option_and_manual_rotation_are_independent(self):
+        image = Image.new("L", (500, 300), 255)
+        ocr = OCR(None, None, False, 90, rotation="90", deskew=False)
+        with patch.object(OCR, "settings", ("tesseract", (), "eng", False)), \
+                patch("intake.readers.deskew_angle") as estimate, \
+                patch.object(OCR, "recognize", return_value=[]) as run:
+            self.assertEqual(ocr.run(image), ([], 0))
+            estimate.assert_not_called()
+            with Image.open(io.BytesIO(run.call_args.args[1])) as rotated:
+                self.assertEqual(rotated.size, (300, 500))
+        self.assertEqual(image.size, (500, 300))
+
+    def test_deskew_report_uses_signed_degrees_for_json_and_direction_in_excel(self):
+        options = SimpleNamespace(document_kind=None, number_format="vi-VN", default_currency=None)
+        for angle, direction in [(-3.1, "clockwise"), (2.5, "counterclockwise")]:
+            page = Page(1, "tesseract-lstm", (), deskew_degrees_ccw=angle)
+            method = process_pages((page,), options)[-1][0]
+            self.assertEqual(method["deskew_degrees_ccw"], angle)
+            self.assertIn(f"{abs(angle)} degrees {direction}", describe_method(method))
+        plain = process_pages((Page(1, "tesseract-lstm", ()),), options)[-1][0]
+        self.assertNotIn("deskew_degrees_ccw", plain)
+        self.assertNotIn("deskewed", describe_method(plain))
+
+    @unittest.skipUnless(shutil.which("tesseract"), "Tesseract executable unavailable")
+    def test_tilted_receipt_and_statement_keep_the_debit_in_its_column(self):
+        langs = subprocess.check_output(["tesseract", "--list-langs"], encoding="utf-8").splitlines()
+        language = next((name for name in ("eng", "vie") if name in langs), None)
+        if language is None:
+            self.skipTest("Tesseract needs eng or vie trained data")
+        receipt, statement = self.root / "receipt.pdf", self.root / "statement.pdf"
+        text_pdf(receipt, RECEIPT_LINES)
+        bank_pdf(statement)
+        for source, tilt in [(receipt, -3), (statement, 4)]:
+            with pymupdf.open(source) as document:
+                transform = pymupdf.Matrix(300 / 72, 300 / 72).prerotate(tilt)
+                page = document[0].get_pixmap(matrix=transform, colorspace=pymupdf.csGRAY)
+                page.save(self.input / (source.stem + ".png"))
+        self.run_intake("--ocr-language", language)
+        report = self.read_report()
+        by_kind = {r["kind"]: r for r in report["documents"]}
+        support, bank = by_kind["supporting_document"], by_kind["bank_statement"]
+        self.assertAlmostEqual(support["methods"][0]["deskew_degrees_ccw"], -3, delta=0.3)
+        self.assertAlmostEqual(bank["methods"][0]["deskew_degrees_ccw"], 4, delta=0.3)
+        self.assertEqual(support["fields"]["total"], "108000")
+        self.assertEqual(bank["fields"]["closing_balance"], "202000")
+        self.assertEqual(support["fields"]["transfer_reference"], "TEST-REF-A")
+        self.assertEqual([(t["debit"], t["credit"]) for t in bank["fields"]["transactions"]],
+                         [("108000", "0"), ("0", "10000")])
+        self.assertEqual(bank["fields"]["transactions"][0]["reference"], "TEST-REF-A")
+        # The single-language model can extract a correct balance with a low
+        # word score. This must still block the proposal at the default cutoff.
+        def low_score(record):
+            return any(issue.startswith("Low OCR score") for issue in record["issues"])
+
+        status = report["payment_review"][0]["debit_status"]
+        if low_score(support) or low_score(bank):
+            self.assertEqual(status, "check_support" if low_score(support) else "check_target")
+            self.assertEqual(report["proposed_matches"], [])
+        else:
+            self.assertEqual(status, "ocr_review_needed")
+            self.assertEqual([s["status"] for s in report["proposed_matches"]], ["ocr_review_needed"])
 
     def test_two_column_forms_keep_page_and_line_for_each_field(self):
         form_pdf(self.input / "invoice.pdf", [

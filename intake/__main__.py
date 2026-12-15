@@ -124,6 +124,8 @@ def process_pages(pages, options):
         if page.method == "tesseract-lstm":
             issues.append(ocr_review_issue(page.number))
             source["median_word_confidence"] = confidence
+            if page.deskew_degrees_ccw:
+                source["deskew_degrees_ccw"] = page.deskew_degrees_ccw
         if not page.lines:
             issues.append(f"No text extracted from page {page.number}")
         sources.append(source)
@@ -370,6 +372,8 @@ def main(argv=None):
     parser.add_argument("--ocr-language", help="Tesseract language or combination. Defaults to installed Vietnamese and English models.")
     parser.add_argument("--tessdata-dir", type=Path)
     parser.add_argument("--force-pdf-ocr", action="store_true")
+    parser.add_argument("--no-deskew", action="store_true",
+                        help="Disable automatic correction of tilted scans before OCR")
     parser.add_argument("--rotation", choices=("auto", "0", "90", "180", "270"), default="auto",
                         help="Clockwise scan rotation in degrees, or Tesseract auto orientation")
     parser.add_argument("--ocr-timeout", type=int, default=90, help="Time limit in seconds for each Tesseract call")
@@ -388,7 +392,7 @@ def main(argv=None):
     if not 0 <= options.min_ocr_score <= 100:
         parser.error("Minimum OCR score must be between 0 and 100")
     options.ocr = OCR(options.ocr_language, options.tessdata_dir, options.force_pdf_ocr,
-                      options.ocr_timeout, options.rotation)
+                      options.ocr_timeout, options.rotation, deskew=not options.no_deskew)
 
     report = build_report(source, options)
     records = report["documents"]

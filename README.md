@@ -1,6 +1,6 @@
 # Financial Document Intake
 
-This Python tool reads purchase invoices, supporting documents, and bank statements locally. It uses Tesseract's long short-term memory (LSTM) model to recognize text in scans. It checks amounts with decimal arithmetic and shows each receipt alongside its possible invoice and bank debit in Excel or JSON.
+This Python tool reads invoices, supporting documents, and bank statements on your computer. It straightens tilted scans and uses Tesseract's long short-term memory (LSTM) model to recognize the text. It checks totals with decimal arithmetic and shows each receipt alongside its possible invoice and bank debit in Excel or JSON.
 
 ![Local document review workflow](docs/document-review.svg)
 
@@ -49,6 +49,26 @@ A receipt for 108,000 VND refers to invoice 12 and transfer TEST-REF-A. The invo
 4. Open **Issues** and compare flagged values with the source pages. In **Field Evidence** and **Bank Transactions**, sort **Minimum OCR Word Score** in ascending order. Then open **Payment Review** to compare the invoice and debit references. **Proposed Matches** lists individual candidates and their locations.
 
 The example produced 15 field locations, two transactions, and two proposals marked `ocr_review_needed` with Tesseract 5.5.3 and the Vietnamese and English models. Rerun with `--min-ocr-score 100` and a different output name to see the stricter cutoff withhold both proposals. Results can vary by model and layout.
+
+### Check the effect of image alignment
+
+Download the [three tilted scans](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-tilted.zip) of the same fictional documents. The invoice tilts 2.5 degrees clockwise, the receipt 3 degrees counterclockwise, and the statement 4 degrees clockwise. Compare the reports below.
+
+~~~powershell
+Expand-Archive .\synthetic-tilted.zip -DestinationPath .\tilted
+.\.venv\Scripts\python.exe -m intake .\tilted --output .\output\aligned.xlsx --tessdata-dir .\tessdata
+.\.venv\Scripts\python.exe -m intake .\tilted --output .\output\unaligned.xlsx --tessdata-dir .\tessdata --no-deskew
+~~~
+
+| Result on these three scans | Alignment off | Alignment on |
+| --- | ---: | ---: |
+| Fields with page and line references | 9 | 15 |
+| Bank transactions extracted | 0 | 2 |
+| Proposed matches requiring review | 0 | 2 |
+
+With alignment off, the reader could not classify the receipt or reconstruct the bank rows. With alignment on, it identified the 108,000 VND debit and kept the 10,000 VND credit separate. These counts describe one synthetic example with the same models as the PDF run. They do not measure accuracy on real documents.
+
+The reader compares row darkness across small rotations on a reduced copy. It applies a correction of 0.4 to 5 degrees only when horizontal text becomes more distinct. The **Documents** sheet shows the correction in **Extraction Methods**. In JSON, a positive `deskew_degrees_ccw` means counterclockwise. The original file stays unchanged. For perspective distortion or curved pages, try another scan.
 
 ## Process another batch
 
@@ -100,4 +120,4 @@ All proposals require human review. Check partial payments, combined payments, r
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ~~~
 
-Tests create fictional XML, PDF, image, CSV, and Excel inputs. They cover two-column forms, missing labels, conflicting currencies, duplicate records, ambiguous matches, and spreadsheet round-tripping. OCR tests require Tesseract and an installed English or Vietnamese model. The model setup tests use in-memory responses.
+Tests create fictional XML, PDF, image, CSV, and Excel inputs. They cover tilted scans, two-column forms, missing labels, conflicting currencies, duplicate records, ambiguous matches, and spreadsheet round-tripping. OCR tests require Tesseract and an installed English or Vietnamese model. The model setup tests use in-memory responses.
