@@ -20,6 +20,8 @@ from .workbook import save_workbook
 OCR_FALLBACK_ISSUE = "OCR page segmentation fallback used"
 PDF_IMAGE_FALLBACK_ISSUE = "PDF page image used for OCR fallback"
 OCR_REVIEW_PREFIX = "Compare OCR values with source page "
+LOW_SCORE_PREFIX = "Low OCR score for "
+DEFAULT_MIN_OCR_SCORE = 60
 
 
 def sha256(path):
@@ -69,7 +71,8 @@ def process_file(path, options):
         fallback_modes = (options.ocr.segmentation, *fallback_modes)
     selected = options.ocr
     for mode in fallback_modes:
-        if kind != "unknown" and all(issue.startswith(OCR_REVIEW_PREFIX) for issue in issues):
+        # Changing a review threshold must not change the OCR transcription.
+        if kind != "unknown" and all(issue.startswith((OCR_REVIEW_PREFIX, LOW_SCORE_PREFIX)) for issue in issues):
             break
         attempt = replace(options.ocr, segmentation=mode, retry_pdf_image=retry_pdf_image)
         try:
@@ -88,7 +91,7 @@ def process_file(path, options):
 
 def extraction_rank(result):
     kind, fields, _, issues, _ = result
-    validation_issues = sum(not issue.startswith(OCR_REVIEW_PREFIX) for issue in issues)
+    validation_issues = sum(not issue.startswith((OCR_REVIEW_PREFIX, LOW_SCORE_PREFIX)) for issue in issues)
     if kind == "unknown":
         return 0, False, 0, -validation_issues
     if kind == "bank_statement":
@@ -140,7 +143,33 @@ def process_pages(pages, options):
         fields, evidence, extra = bank_document(pages, options.number_format,
                                                 options.default_currency)
         issues.extend(extra)
+    minimum = getattr(options, "min_ocr_score", DEFAULT_MIN_OCR_SCORE)
+    issues.extend(check_ocr_lines(pages, evidence, fields.get("transactions", ()), minimum))
     return kind, fields, evidence, issues, sources
+
+
+def check_ocr_lines(pages, evidence, transactions, minimum):
+    """Score the line used for extraction, including labels and descriptions."""
+    by_number = {page.number: page for page in pages}
+
+    def check(name, position):
+        page = by_number[position["page"]]
+        if page.method != "tesseract-lstm":
+            return
+        lines = page.ocr_lines if position.get("layout") == "tesseract-lines" else page.lines
+        line = lines[position["line"] - 1]
+        scores = [word.confidence for word in line.words if word.confidence is not None]
+        if scores:
+            score = min(scores)
+            position["min_word_confidence"] = score
+            if score < minimum:
+                yield (f"{LOW_SCORE_PREFIX}{name} on page {page.number}, line {position['line']} "
+                       f"({score:g} below {minimum})")
+
+    for name, position in evidence.items():
+        yield from check(name, position)
+    for index, row in enumerate(transactions, 1):
+        yield from check(f"transaction {index}", row["evidence"])
 
 
 def ocr_review_issue(page):
@@ -171,7 +200,9 @@ def candidates(records):
             for row in fields.get("transactions", []):
                 if row["reference"] and row["debit"]:
                     key = row["reference"].strip().upper(), row["debit"], fields["currency"]
-                    transfers[key].append({"source": record["source"], **row["evidence"]})
+                    location = {name: value for name, value in row["evidence"].items()
+                                if name != "min_word_confidence"}
+                    transfers[key].append({"source": record["source"], **location})
 
     proposals = []
     proposals_by_reference = defaultdict(list)
@@ -310,6 +341,8 @@ def main(argv=None):
     parser.add_argument("--rotation", choices=("auto", "0", "90", "180", "270"), default="auto",
                         help="Clockwise scan rotation in degrees, or Tesseract auto orientation")
     parser.add_argument("--ocr-timeout", type=int, default=90, help="Time limit in seconds for each Tesseract call")
+    parser.add_argument("--min-ocr-score", type=int, default=DEFAULT_MIN_OCR_SCORE,
+                        help="Flag extracted lines below this Tesseract score (0 to 100, default %(default)s)")
     options = parser.parse_args(argv)
     source, output = options.source.resolve(), options.output.resolve()
     if not source.exists():
@@ -320,6 +353,8 @@ def main(argv=None):
         parser.error("Output already exists. Choose a new file name.")
     if options.ocr_timeout <= 0:
         parser.error("OCR timeout must be greater than zero")
+    if not 0 <= options.min_ocr_score <= 100:
+        parser.error("Minimum OCR score must be between 0 and 100")
     options.ocr = OCR(options.ocr_language, options.tessdata_dir, options.force_pdf_ocr,
                       options.ocr_timeout, options.rotation)
 

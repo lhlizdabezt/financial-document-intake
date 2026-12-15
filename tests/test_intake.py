@@ -1,6 +1,7 @@
 """Tests generate their own accounting fixtures. No business data is required."""
 
 import csv
+import io
 import json
 import shutil
 import subprocess
@@ -19,7 +20,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from intake.__main__ import candidates, process_file, process_pages
 from intake.extract import parse_amount, parse_date
-from intake.readers import DocumentReadError, Line, OCR, Page
+from intake.readers import DocumentReadError, Line, OCR, Page, Word
+from intake.workbook import save_workbook
 
 
 INVOICE_XML = """<HDon xmlns="urn:synthetic:invoice"><DLHDon>
@@ -115,6 +117,101 @@ class IntakeTests(unittest.TestCase):
 
     def read_report(self):
         return json.loads(self.report.read_text(encoding="utf-8"))
+
+    def test_missing_titles_recover_fields_without_proposing_matches(self):
+        invoice = [
+            "Invoice Number: 00000012", "Series: TEST26", "Date: 2026-11-10",
+            "Seller Tax ID: 0000000000", "Subtotal: 100000", "VAT Amount: 8000", "Total: 108000 VND",
+        ]
+        text_pdf(self.input / "invoice.pdf", invoice)
+        text_pdf(self.input / "receipt.pdf", RECEIPT_LINES[1:])
+        write_csv(self.input / "statement.csv", BANK_ROWS)
+        self.run_intake()
+        report = self.read_report()
+        records = {record["kind"]: record for record in report["documents"]}
+        for kind in ("invoice", "supporting_document"):
+            record = records[kind]
+            self.assertEqual(record["fields"]["total"], "108000")
+            self.assertEqual(record["status"], "review_needed")
+            self.assertTrue(record["issues"][0].startswith("Document type inferred"))
+        self.assertEqual(report["proposed_matches"], [])
+
+    def test_titleless_vietnamese_ocr_and_conflicting_inputs(self):
+        options = SimpleNamespace(document_kind=None, number_format="vi-VN", default_currency=None)
+
+        def read(lines):
+            page = Page(1, "tesseract-lstm", (), tuple(Line(text, ()) for text in lines))
+            return process_pages((page,), options)
+
+        invoice = ["Ký hiệu: TEST26", "Cộng tiền hàng: 100.000", "Tiền thuế GTGT: 8.000",
+                   "Trị giá thanh toán: 108.000 VND"]
+        receipt = ["Ngày giao dịch: 11/11/2026", "Mã giao dịch: TEST-A", "Số tiền: 108.000 VND"]
+        statement = ["Số dư đầu kỳ: 300.000", "Số dư cuối kỳ: 192.000"]
+        self.assertEqual(read(invoice)[0], "invoice")
+        self.assertEqual(read(receipt)[0], "supporting_document")
+        self.assertEqual(read(statement)[0], "bank_statement")
+        self.assertEqual(read([*invoice, *receipt])[0], "unknown")
+        self.assertEqual(read(["VAT Invoice", "Receipt", *invoice])[0], "unknown")
+        self.assertEqual(read(["Total: 108.000 VND", "Date: 2026-11-11"])[0], "unknown")
+        self.assertEqual(read(["Series: TEST26", "Subtotal: 100", "Total VAT: 8"])[0], "unknown")
+
+    def test_low_word_score_blocks_matches_even_with_high_page_median(self):
+        options = SimpleNamespace(document_kind=None, number_format="vi-VN", default_currency=None)
+        native = tuple(Line(text, (Word(text, 1, 1, 3, 3, 59.9 if index == 5 else 97.0),))
+                       for index, text in enumerate(RECEIPT_LINES))
+        page = Page(1, "tesseract-lstm", (native[0],), native)
+        kind, fields, evidence, issues, methods = process_pages((page,), options)
+        self.assertEqual(methods[0]["median_word_confidence"], 97.0)
+        self.assertEqual(evidence["total"], {"page": 1, "line": 6,
+                                            "layout": "tesseract-lines", "min_word_confidence": 59.9})
+        self.assertIn("Low OCR score for total on page 1, line 6 (59.9 below 60)", issues)
+        self.assertNotIn("108000", " ".join(issues))
+        receipt = {"source": "receipt.png", "kind": kind, "fields": fields, "evidence": evidence,
+                   "methods": methods, "issues": issues, "status": "review_needed", "sha256": "synthetic"}
+        invoice = {"source": "invoice.xml", "kind": "invoice", "methods": [], "issues": [],
+                   "fields": {"invoice_number": "12", "currency": "VND", "total": Decimal("108000")}}
+        self.assertEqual(candidates([receipt, invoice]), [])
+        with io.BytesIO() as stream:
+            save_workbook({"documents": [receipt], "proposed_matches": []}, stream)
+            workbook = load_workbook(stream)
+            self.addCleanup(workbook.close)
+            fields = {row[1]: row for row in workbook["Field Evidence"].values}
+            self.assertEqual(fields["total"][2:], ("Page 1, OCR line 6", 59.9))
+        options.min_ocr_score = 59
+        receipt["issues"] = process_pages((page,), options)[3]
+        self.assertEqual(candidates([receipt, invoice])[0]["status"], "ocr_review_needed")
+
+    def test_bank_row_uses_lowest_word_score_and_exact_cutoff(self):
+        options = SimpleNamespace(document_kind=None, number_format="vi-VN", default_currency=None)
+
+        def line(values, score=90):
+            return Line(" ".join(str(value) for value in values if value is not None),
+                        tuple(Word(str(value), i * 100, 0, i * 100 + 75, 10, score if i in (3, 4) else 96)
+                              for i, value in enumerate(values) if value is not None))
+
+        lines = (line(["Bank Statement"]), line(["Opening Balance: 300.000"]), line(["Currency: VND"]),
+                 line(BANK_ROWS[2]), line(BANK_ROWS[3], 58), line(BANK_ROWS[4], 60),
+                 line(["Closing Balance: 202.000"]))
+        page = Page(1, "tesseract-lstm", lines)
+        kind, fields, evidence, issues, methods = process_pages((page,), options)
+        self.assertEqual(kind, "bank_statement")
+        self.assertEqual(issues, ["Compare OCR values with source page 1",
+                                  "Low OCR score for transaction 1 on page 1, line 5 (58 below 60)"])
+        self.assertEqual(fields["transactions"][0]["evidence"]["min_word_confidence"], 58)
+        self.assertEqual(fields["transactions"][1]["evidence"]["min_word_confidence"], 60)
+        statement = {"source": "statement.png", "kind": kind, "fields": fields, "evidence": evidence,
+                     "methods": methods, "issues": issues, "status": "review_needed", "sha256": "synthetic"}
+        with io.BytesIO() as stream:
+            save_workbook({"documents": [statement], "proposed_matches": []}, stream)
+            workbook = load_workbook(stream)
+            self.addCleanup(workbook.close)
+            self.assertEqual(workbook["Bank Transactions"]["K2"].value, 58)
+
+    def test_out_of_range_ocr_score_rejected_before_reading(self):
+        (self.input / "invoice.xml").write_text(INVOICE_XML, encoding="utf-8")
+        for invalid in ("-1", "101", "invalid"):
+            self.run_intake("--min-ocr-score", invalid, code=2)
+            self.assertFalse(self.report.exists())
 
     def test_ocr_fallback_prefers_reconciled_statement_over_extra_rows(self):
         rows = [{"debit": Decimal(100)}, {"credit": Decimal(20)}]

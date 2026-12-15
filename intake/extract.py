@@ -149,10 +149,36 @@ def classify(pages):
                     candidates.add(kind)
     if len(candidates) == 1:
         return candidates.pop(), []
-    if not candidates and any(bank_header(line.words) for page in pages for line in page.lines):
-        return "bank_statement", ["Statement inferred from date, debit, and credit columns"]
-    issue = "Conflicting document titles" if candidates else "No recognized document title"
-    return "unknown", [issue]
+    if candidates:
+        return "unknown", ["Conflicting document titles"]
+    return infer_from_fields(pages)
+
+
+def infer_from_fields(pages):
+    """Recover titleless forms from distinct label groups on a single page."""
+    def labels(lines, groups):
+        return {field for _, field, _ in labeled_values(lines[:80], groups)}
+
+    hints = {}
+    for page in pages:
+        if any(bank_header(line.words) for line in page.lines):
+            hints["bank_statement"] = "date, debit, and credit columns"
+        for lines in (page.lines, page.ocr_lines):
+            if not lines:
+                continue
+            # A bare invoice number can also occur on a receipt.
+            invoice = labels(lines, INVOICE_LABELS)
+            if {"subtotal", "tax", "total"} <= invoice and invoice & {"series", "seller_tax_id"}:
+                hints["invoice"] = "invoice totals and a seller tax ID or series"
+            support = labels(lines, SUPPORT_LABELS)
+            if {"date", "total"} <= support and support & {"document_reference", "transfer_reference"}:
+                hints["supporting_document"] = "date, amount, and payment or document reference"
+            if {"opening_balance", "closing_balance"} <= labels(lines, STATEMENT_LABELS):
+                hints["bank_statement"] = "opening and closing balances"
+    if len(hints) == 1:
+        kind, basis = next(iter(hints.items()))
+        return kind, [f"Document type inferred from {basis}. Verify against the original."]
+    return "unknown", ["Conflicting document fields" if hints else "No recognized document title"]
 
 
 def label_value(text, aliases):
@@ -166,23 +192,28 @@ def label_value(text, aliases):
     return None
 
 
-def find_fields(pages, labels):
-    fields, evidence, issues = {}, {}, []
+def labeled_values(lines, labels):
+    # Match long aliases first, so "Total VAT" cannot count as "Total".
     aliases = sorted(((alias, field) for field, terms in labels.items() for alias in terms),
                      key=lambda item: len(item[0]), reverse=True)
-    for page in pages:
-        for row, line in enumerate(page.lines, 1):
-            for alias, field in aliases:
-                value = label_value(line.text, (alias,))
-                if not value:
-                    continue
-                if field not in fields:
-                    fields[field] = value
-                    evidence[field] = {"page": page.number, "line": row}
-                elif fold(fields[field]) != fold(value):
-                    issues.append(f"Conflicting values for {field}")
+    for row, line in enumerate(lines, 1):
+        for alias, field in aliases:
+            if value := label_value(line.text, (alias,)):
+                yield row, field, value
                 break
+
+
+def find_fields(pages, labels):
+    fields, evidence, issues = {}, {}, []
+    for page in pages:
+        for row, field, value in labeled_values(page.lines, labels):
+            if field not in fields:
+                fields[field] = value
+                evidence[field] = {"page": page.number, "line": row}
+            elif fold(fields[field]) != fold(value):
+                issues.append(f"Conflicting values for {field}")
     return fields, evidence, issues
+
 
 def invoice_header_fields(pages, fields, evidence, issues):
     seller = evidence.get("seller")

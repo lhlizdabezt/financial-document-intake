@@ -53,10 +53,11 @@ def save_workbook(report, stream):
            for key in (*IDENTITY, *AMOUNTS)), "Extraction Methods", "SHA-256"))
     append(vat_groups, ("Source", "VAT Rate", "Taxable Base", "Tax"))
     append(transactions, ("Source", "Date", "Description", "Reference", "Debit", "Credit",
-                          "Running Balance", "Currency", "Evidence", "Unrecognized Amount Fields"))
+                          "Running Balance", "Currency", "Evidence", "Unrecognized Amount Fields",
+                          "Minimum OCR Word Score"))
     append(periods, ("Source", "Start Date", "End Date", "Row Count", "Opening Balance",
                      "Closing Balance", "Total Debit", "Total Credit", "Currency", "Evidence"))
-    append(provenance, ("Source", "Field", "Evidence"))
+    append(provenance, ("Source", "Field", "Evidence", "Minimum OCR Word Score"))
     append(issues, ("Source", "Document Type", "Issue"))
     append(matches, ("Supporting Document", "Matched By", "Review Status", "Target", "Evidence"))
 
@@ -69,12 +70,16 @@ def save_workbook(report, stream):
             append(vat_groups, (source, group["vat_rate"], group["base"], group["tax"]))
         for row in fields.get("transactions", []):
             append(transactions, (source, *(row.get(key) for key in TRANSACTION), fields.get("currency"),
-                                  locator(row["evidence"]), ", ".join(row["invalid_amounts"])))
+                                  locator(row["evidence"]), ", ".join(row["invalid_amounts"]),
+                                  row["evidence"].get("min_word_confidence")))
         for period in fields.get("periods", []):
             append(periods, (source, *(period.get(key) for key in PERIOD), fields.get("currency"),
                              locator(period["evidence"])))
         for name, evidence in record["evidence"].items():
-            append(provenance, (source, name, locator(evidence) if isinstance(evidence, dict) else evidence))
+            if isinstance(evidence, dict):
+                append(provenance, (source, name, locator(evidence), evidence.get("min_word_confidence")))
+            else:
+                append(provenance, (source, name, evidence, None))
         for issue in record["issues"]:
             append(issues, (source, kind, issue))
 

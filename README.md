@@ -1,6 +1,6 @@
 # Financial Document Intake
 
-A local Python tool that stages purchase invoices, payment evidence, and bank statements for review. It uses Tesseract's long short-term memory (LSTM) model to read scans, deterministic field extraction to build review candidates, and exact decimal arithmetic to check totals and balances. Review the results in Excel or consume the JSON report from another local tool.
+This Python tool reads purchase invoices, payment records, and bank statements locally. Tesseract's long short-term memory (LSTM) model reads scans. The program extracts labeled fields, checks totals and balances with decimal arithmetic, and proposes links between documents. Review the results in Excel or use the JSON report in a local application.
 
 ![Local document review workflow](docs/document-review.svg)
 
@@ -25,7 +25,7 @@ Download the [synthetic PDFs](https://github.com/lhlizdabezt/financial-document-
 | --- | --- | --- |
 | Vietnamese e-invoice XML | Structured invoice XML with a DLHDon element | Invoice identity, dates, currency, parties, subtotal, VAT, total, and any available VAT groups |
 | Invoice or supporting-document PDF, JPEG, PNG, TIFF, or BMP | One invoice, payment receipt, payment voucher, delivery note, purchase order, or similar document | Labeled fields with source page and line numbers |
-| Bank statement PDF or image | Recognizable statement title and separate date, debit, and credit columns | Candidate transactions with source page and line numbers, opening and closing balance checks, and per-row checks when available |
+| Bank statement PDF or image | Statement title or balance labels and separate date, debit, and credit columns | Candidate transactions with source page and line numbers, opening and closing balance checks, and per-row checks when available |
 | Bank statement CSV or XLSX | Date, Debit, and Credit headers, with optional Description, Reference, and Balance columns | Candidate transactions with sheet or CSV row numbers |
 | Unrecognized input | Unsupported title, schema, or layout | Review flag when the format is supported, with successful documents in the same batch retained |
 
@@ -51,18 +51,31 @@ Use one logical document per file. A multi-page PDF or TIFF can contain one logi
 
    Use <code>--number-format en-US</code> for US-style monetary strings. If the source contains no currency label, set <code>--default-currency</code> only when the source batch shares that currency. If fields remain missing in a PDF with damaged text, rerun it with <code>--force-pdf-ocr</code>. Start a separate batch with <code>--rotation 90</code>, <code>180</code>, or <code>270</code> for pages that need a known clockwise rotation. Use <code>--document-kind bank_statement</code> for a batch of known statement pages with unrecognized titles.
 
-4. Review the report against the original documents. In Excel, start with **Issues**, then check the document rows, VAT groups, bank transactions, period totals, field evidence, and proposed matches. Source references identify PDF or OCR page and extracted line numbers, or spreadsheet sheet and row numbers. Excel stores amounts as text to preserve exact decimal values and invoice references as text to retain leading zeros. Move confirmed values into the ERP workflow using the existing 33-column import workbook and company-specific posting mappings.
+4. Check **Issues** first. In **Field Evidence** and **Bank Transactions**, sort **Minimum OCR Word Score** from lowest to highest. Compare each flagged line with the original page. Then review VAT groups, period totals, and proposed matches. For spreadsheets, the evidence identifies the sheet and row. Excel stores amounts and references as text to preserve decimal values and leading zeros.
 
-To reproduce the sample workbook, extract `synthetic-inputs.zip` and pass the extracted folder to the command with a new `.xlsx` output path. The **Bank Transactions** sheet shows one debit and one credit. The **Proposed Matches** sheet links the receipt to the invoice and to the bank debit. Both proposals are marked `ocr_review_needed` and include the source filename. The bank match also includes the page and line for the debit. The same results are available in the [JSON review report](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.json).
+## Try the sample
+
+Download [synthetic-inputs.zip](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-inputs.zip) to the repository folder. Run the two commands below with the environment from step 1.
+
+~~~powershell
+Expand-Archive .\synthetic-inputs.zip -DestinationPath .\input
+.\.venv\Scripts\python.exe -m intake .\input --output .\output\review.xlsx
+~~~
+
+The [sample workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.xlsx) and [JSON report](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.json) contain 15 field locations and two bank transactions. The receipt refers to a 108,000 VND invoice and the debit for the same amount. Both proposed matches carry the status `ocr_review_needed`. OCR output can vary by engine and language model.
+
+To see the effect of a stricter review setting, run the same batch with `--min-ocr-score 100` and a new output name. With Tesseract 5.5.3 and the Vietnamese model, the sample retained all extracted values and withheld both proposals.
 
 ## Review logic
 
+- **Missing titles** trigger a check for groups of English or Vietnamese field labels. For example, a subtotal, tax, total, and seller tax ID suggest an invoice. The tool flags inferred types for review and excludes them from payment proposals. Conflicting clues leave the type unknown.
 - **Invoice identity** uses seller tax ID, series, and invoice number. For common Vietnamese layouts, the tool can read an invoice number near its series and distinguish a generic tax code in the seller block from a tax code in the buyer block. Repeated source bytes and repeated identities are surfaced for review.
 - **Invoice totals** compare subtotal plus VAT with the stated total. When the XML supplies VAT groups, group amounts are checked against the corresponding invoice totals.
 - **Statement balances** compare the opening balance plus credits minus debits with the closing balance. Running balances and ascending transaction dates are checked when the source layout supplies them. Conflicting currency codes on statement amounts block payment-match proposals, even when the arithmetic balances.
 - **Supporting records** propose a match when the invoice or transfer reference, amount, and currency agree with a candidate in the same batch and the records pass the relevant field checks. Conflicting currency codes within an invoice or supporting document prevent a proposal. A proposal is marked `ambiguous` when a supporting record has multiple possible targets or multiple supporting records point to the same target. Otherwise, proposals that rely on OCR are marked `ocr_review_needed`. Keep related files in one input folder if cross-document proposals are needed.
 - **PDF text layers** are checked first. If extraction or reconciliation needs review and an image covers at least half the page, intake retries those pages with local OCR. It keeps the original result when the model is unavailable or the retry yields no stronger candidate.
-- **OCR candidates** remain flagged for comparison with the original page. The tool checks both geometric rows and Tesseract's own text lines so neighboring blocks can remain separate. If a bank scan has extraction or balance issues, intake can retry with alternate Tesseract segmentation modes. It prioritizes results that pass the field and reconciliation checks, then considers the number of extracted rows and fields. Median OCR word confidence is a model score that can help prioritize review.
+- **OCR layout** uses geometric rows to preserve bank columns and Tesseract lines to separate adjacent text blocks. For scans with extraction or balance issues, the tool can retry with different page segmentation modes. It favors results that pass validation before considering how many fields or rows were extracted.
+- **OCR scores** summarize the page median and the lowest word score on each extracted field line or transaction row. The minimum includes labels and descriptions. If any scored line falls below 60, the tool flags that line and withholds proposals involving the entire document. Set `--min-ocr-score` to an integer from 0 to 100 to adjust the cutoff. Scores help prioritize review and do not measure the probability that a value is correct. Every OCR page still requires review. JSON records the line score as `min_word_confidence` in the corresponding evidence object. Native text and structured input have no OCR score.
 
 The tool reads local files and starts a local OCR process. The reports contain extracted financial values, references, source filenames, and hashes. Store them with the original records and keep those files outside version control. The source repository uses synthetic examples and tests.
 
@@ -72,7 +85,7 @@ The tool reads local files and starts a local OCR process. The reports contain e
 
 **What if a valid payment covers several invoices?** The current match rule handles one exact amount and reference at a time. Review bulk payments, partial payments, refunds, renumbered files, and foreign exchange manually.
 
-**Which output should I use?** Choose `.xlsx` for manual review in Excel and `.json` for a local program that consumes structured data. Both are draft evidence reports. Use your established ERP workbook for account mappings, voucher numbers, and import formatting.
+**Which output should I use?** Choose `.xlsx` for manual review in Excel and `.json` for another program. Both outputs are drafts. The tool does not post transactions to an accounting system.
 
 **What do the exit codes mean?** Exit 0 means the draft report was saved and files were readable. Exit 1 means saving failed. Exit 2 means invalid invocation or at least one unreadable document. When a report was saved, check its issues regardless of the exit code.
 
