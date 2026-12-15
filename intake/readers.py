@@ -15,6 +15,8 @@ import pymupdf
 from openpyxl import load_workbook
 from PIL import Image, ImageOps
 
+from .extract import normalized_header, transaction_columns
+
 IMAGES = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}
 TABLES = {".csv", ".xlsx"}
 SUPPORTED = IMAGES | TABLES | {".pdf", ".xml"}
@@ -221,16 +223,31 @@ def read_pages(path, ocr):
     return tuple(pages)
 
 
+def statement_delimiter(preview):
+    # Statement metadata often uses two cells while transactions use six.
+    # Guessing from a constant column count also mistakes decimal commas for
+    # separators in some semicolon-delimited exports.
+    choices = []
+    for separator in ",;\t":
+        rows = csv.reader(io.StringIO(preview), delimiter=separator)
+        if any(transaction_columns(normalized_header(row)) for row in rows):
+            choices.append(separator)
+    if len(choices) > 1:
+        raise DocumentReadError("Conflicting delimiters in statement headers")
+    if choices:
+        return choices[0]
+    try:
+        return csv.Sniffer().sniff(preview, delimiters=",;\t").delimiter
+    except csv.Error:
+        return ","
+
+
 def read_tables(path):
     if path.suffix.casefold() == ".csv":
         with path.open(encoding="utf-8-sig", newline="") as stream:
-            preview = stream.read(4096)
+            preview = stream.read(32768)
             stream.seek(0)
-            try:
-                dialect = csv.Sniffer().sniff(preview, delimiters=",;\t")
-            except csv.Error:
-                dialect = "excel"
-            yield "CSV", list(csv.reader(stream, dialect))
+            yield "CSV", list(csv.reader(stream, delimiter=statement_delimiter(preview)))
         return
 
     workbook = load_workbook(path, read_only=True, data_only=True, keep_links=False)

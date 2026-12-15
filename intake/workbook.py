@@ -36,6 +36,26 @@ def append(sheet, values):
             cell.data_type = "s"
 
 
+def payment_sheet(workbook, report):
+    """Display both sides of a payment together, even when one side is missing."""
+    sheet = workbook.create_sheet("Payment Review")
+    append(sheet, ("Supporting Document", "Date", "Amount", "Currency",
+                   "Invoice Reference", "Invoice Status", "Invoice",
+                   "Transfer Reference", "Debit Status", "Statement", "Debit Evidence"))
+    documents = {record["source"]: record["fields"] for record in report["documents"]}
+    single = {(item["source"], item["matched_by"]): item["targets"][0]
+              for item in report["proposed_matches"] if item["status"] != "ambiguous"}
+    for entry in report.get("payment_review", []):
+        source = entry["source"]
+        fields = documents[source]
+        invoice = single.get((source, "invoice_reference"))
+        debit = single.get((source, "transfer_reference"), {})
+        append(sheet, (source, fields.get("date"), fields.get("total"), fields.get("currency"),
+                       fields.get("invoice_reference"), entry["invoice_status"], invoice,
+                       fields.get("transfer_reference"), entry["debit_status"],
+                       debit.get("source"), locator(debit)))
+
+
 def save_workbook(report, stream):
     workbook = Workbook()
     documents = workbook.active
@@ -49,7 +69,7 @@ def save_workbook(report, stream):
     issues = workbook.create_sheet("Issues")
     matches = workbook.create_sheet("Proposed Matches")
 
-    append(documents, ("Source", "Document Type", "Review Status", *(key.replace("_", " ").title()
+    append(documents, ("Source", "Document Type", "Review Status", *(key.replace("_", " ").title().replace(" Id", " ID")
            for key in (*IDENTITY, *AMOUNTS)), "Extraction Methods", "SHA-256"))
     append(vat_groups, ("Source", "VAT Rate", "Taxable Base", "Tax"))
     append(transactions, ("Source", "Date", "Description", "Reference", "Debit", "Credit",
@@ -88,6 +108,7 @@ def save_workbook(report, stream):
             source, evidence = (target["source"], locator(target)) if isinstance(target, dict) else (target, "")
             append(matches, (proposal["source"], proposal["matched_by"], proposal["status"], source, evidence))
 
+    payment_sheet(workbook, report)
     for sheet in workbook.worksheets:
         sheet.freeze_panes = "B2"
         sheet.auto_filter.ref = sheet.dimensions

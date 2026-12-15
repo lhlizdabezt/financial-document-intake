@@ -18,9 +18,9 @@ import pymupdf
 from openpyxl import Workbook, load_workbook
 from PIL import Image, ImageDraw, ImageFont
 
-from intake.__main__ import candidates, process_file, process_pages
-from intake.extract import parse_amount, parse_date
-from intake.readers import DocumentReadError, Line, OCR, Page, Word
+from intake.__main__ import candidates, process_file, process_pages, reconcile
+from intake.extract import currency_codes, parse_amount, parse_date
+from intake.readers import DocumentReadError, Line, OCR, Page, Word, statement_delimiter
 from intake.workbook import save_workbook
 
 
@@ -61,6 +61,15 @@ def text_pdf(path, lines):
         page = doc.new_page()
         for index, text in enumerate(lines, 1):
             page.insert_text((36, 25 * index), text, fontsize=12)
+        doc.save(path)
+
+
+def form_pdf(path, rows):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=650, height=360)
+        for index, row in enumerate(rows, 1):
+            for x, text in zip((38, 334), row):
+                page.insert_text((x, 35 * index), text, fontsize=12)
         doc.save(path)
 
 
@@ -117,6 +126,100 @@ class IntakeTests(unittest.TestCase):
 
     def read_report(self):
         return json.loads(self.report.read_text(encoding="utf-8"))
+
+    def test_two_column_forms_keep_page_and_line_for_each_field(self):
+        form_pdf(self.input / "invoice.pdf", [
+            ("VAT Invoice",), ("Invoice Number: 00000012", "Series: TEST26"),
+            ("Date: 2026-11-10", "Seller Tax ID: 0000000000"),
+            ("Subtotal: 100000", "VAT Amount: 8000"), ("Total: 108000 VND",)])
+        form_pdf(self.input / "receipt.pdf", [
+            ("Payment Receipt",), ("Receipt No: TEST-REC-001", "Date: 2026-11-11"),
+            ("Invoice Reference: 12", "Transfer Reference: TEST-REF-A"),
+            ("Amount Paid: 108000 VND",)])
+        write_csv(self.input / "statement.csv", BANK_ROWS)
+        self.run_intake()
+        report = self.read_report()
+        invoice, receipt, _ = report["documents"]
+        self.assertEqual(invoice["fields"]["invoice_number"], "00000012")
+        self.assertEqual(invoice["fields"]["series"], "TEST26")
+        for key in ("subtotal", "tax"):
+            self.assertEqual(invoice["evidence"][key], {"page": 1, "line": 4})
+        self.assertEqual(receipt["fields"]["invoice_reference"], "12")
+        self.assertEqual(receipt["fields"]["transfer_reference"], "TEST-REF-A")
+        self.assertEqual(report["payment_review"], [{"source": "receipt.pdf",
+                         "invoice_status": "unique_candidate", "debit_status": "unique_candidate"}])
+
+    def test_gaps_alone_do_not_create_fields_or_hide_conflicting_values(self):
+        form_pdf(self.input / "receipt.pdf", [("Receipt",), ("Receipt No:", "TEST-REC-001"),
+                 ("Date: 2026-11-11", "Transfer Reference: A"),
+                 ("Amount Paid: 108000 VND", "Total: 180000 VND")])
+        self.run_intake()
+        report = self.read_report()
+        record = report["documents"][0]
+        self.assertEqual(record["fields"]["document_reference"], "TEST-REC-001")
+        self.assertIn("Conflicting values for total", record["issues"])
+        self.assertEqual(report["payment_review"][0]["debit_status"], "check_support")
+
+    def test_shared_ocr_row_keeps_low_score_for_both_references(self):
+        options = SimpleNamespace(document_kind=None, number_format="vi-VN", default_currency=None)
+        words = (Word("Invoice Reference: 12", 0, 10, 100, 20, 95),
+                 Word("Transfer Reference: TEST-REF-A", 200, 10, 290, 20, 52))
+        row = Line(" ".join(w.value for w in words), words)
+        lines = (Line("Payment Receipt", ()), Line("Date: 2026-11-11", ()),
+                 row, Line("Amount Paid: 108000 VNĐ", ()))
+        page = Page(1, "tesseract-lstm", lines)
+        _, fields, evidence, issues, _ = process_pages((page,), options)
+        self.assertEqual(fields["total"], Decimal(108000))
+        for key in ("invoice_reference", "transfer_reference"):
+            self.assertEqual(evidence[key]["min_word_confidence"], 52)
+            self.assertTrue(any(issue.startswith("Low OCR score for " + key) for issue in issues))
+
+    def test_dong_labels_and_conflicting_currencies(self):
+        for suffix in ("VNĐ", "vnđ", "đồng", "Vietnamese dong", "₫", "VND"):
+            amount = f"108.000 {suffix}"
+            self.assertEqual(parse_amount(amount, "vi-VN"), Decimal(108000))
+            self.assertEqual(currency_codes(amount), {"VND"})
+        self.assertEqual(currency_codes("USD 108.000 VNĐ"), {"USD", "VND"})
+        self.assertIsNone(parse_amount("108.000 unknown", "vi-VN"))
+
+    def test_payment_review_identifies_unmatched_and_flagged_documents(self):
+        (self.input / "invoice.xml").write_text(INVOICE_XML, encoding="utf-8")
+        write_csv(self.input / "statement.csv", [*BANK_ROWS[:-1], ("Closing Balance", 111111)])
+        text_pdf(self.input / "receipt.pdf", RECEIPT_LINES)
+        text_pdf(self.input / "other.pdf", [*RECEIPT_LINES[:4], "Amount Paid: 5000 VND"])
+        text_pdf(self.input / "refund.pdf", [*RECEIPT_LINES[:3], "Invoice Reference: 999",
+                 "Transfer Reference: TEST-REF-B", "Amount Paid: 10000 VND"])
+        self.run_intake()
+        report = self.read_report()
+        statuses = {row["source"]: (row["invoice_status"], row["debit_status"])
+                    for row in report["payment_review"]}
+        self.assertEqual(statuses["receipt.pdf"], ("unique_candidate", "check_target"))
+        self.assertEqual(statuses["other.pdf"], ("amount_or_currency_differs", "missing_reference"))
+        # A credit with the same reference cannot qualify as a payment debit.
+        self.assertEqual(statuses["refund.pdf"], ("no_candidate", "no_candidate"))
+        self.assertEqual(len(report["proposed_matches"]), 1)
+
+    def test_statement_delimiters_with_variable_width_headers_and_decimal_commas(self):
+        for name, delimiter in (("semicolon", ";"), ("tab", "\t"), ("comma", ",")):
+            with (self.input / f"{name}.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+                csv.writer(stream, delimiter=delimiter).writerows([
+                    ("Currency", "VND"), ("Opening Balance", "200.000,00"),
+                    ("Date", "Description", "Reference", "Debit", "Credit", "Balance"),
+                    ("2026-11-11", "Synthetic, receipt; test", "TEST-REF-A", "108.000,00", "", "92.000,00"),
+                    ("Closing Balance", "92.000,00")])
+        self.run_intake()
+        records = self.read_report()["documents"]
+        self.assertEqual(len(records), 3)
+        for record in records:
+            self.assertEqual(record["issues"], [])
+            row, = record["fields"]["transactions"]
+            self.assertEqual(row["description"], "Synthetic, receipt; test")
+            self.assertEqual(row["debit"], "108000.00")
+            self.assertEqual(row["evidence"], {"sheet": "CSV", "row": 4})
+
+    def test_mixed_statement_headers_are_rejected(self):
+        with self.assertRaises(DocumentReadError):
+            statement_delimiter("Date;Debit;Credit\nDate,Debit,Credit\n")
 
     def test_missing_titles_recover_fields_without_proposing_matches(self):
         invoice = [
@@ -238,7 +341,7 @@ class IntakeTests(unittest.TestCase):
         options = SimpleNamespace(document_kind=None, number_format="vi-VN", default_currency=None,
                                   ocr=OCR(None, None, False, 90))
         with patch("intake.__main__.read_pages", side_effect=[
-            (page,), DocumentReadError("No model"), DocumentReadError("No model")
+            (page,), *[DocumentReadError("No model") for _ in range(3)]
         ]):
             kind, fields, _, issues, methods = process_file(self.input / "invoice.pdf", options)
         self.assertEqual(kind, "invoice")
@@ -270,6 +373,8 @@ class IntakeTests(unittest.TestCase):
         records = [invoice, receipt, statement]
         proposals = candidates(records)
         self.assertEqual([item["status"] for item in proposals], ["ocr_review_needed", "ocr_review_needed"])
+        self.assertEqual(reconcile(records)[1], [{"source": "receipt.pdf",
+                         "invoice_status": "ocr_review_needed", "debit_status": "ocr_review_needed"}])
         self.assertEqual(proposals[1]["targets"], [{"source": "statement.png", "page": 1, "line": 5}])
         invoice["issues"].append("Subtotal plus VAT differs from total")
         self.assertEqual([item["matched_by"] for item in candidates(records)], ["transfer_reference"])
@@ -297,6 +402,8 @@ class IntakeTests(unittest.TestCase):
         bank_matches = [proposal for proposal in proposals if proposal["matched_by"] == "transfer_reference"]
         self.assertTrue(all(proposal["targets"] == [{"source": "statement.csv", "sheet": "CSV", "row": 4}]
                             for proposal in bank_matches))
+        self.assertEqual([item["debit_status"] for item in self.read_report()["payment_review"]],
+                         ["ambiguous", "ambiguous"])
 
     def test_review_workbook_preserves_values_evidence_and_literal_text(self):
         self.report = self.root / "review.xlsx"
@@ -324,6 +431,9 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(transactions["H2"].value, "VND")
         self.assertEqual(transactions["I2"].value, "CSV, row 4")
         self.assertEqual(workbook["Proposed Matches"].max_row, 3)
+        self.assertEqual(list(workbook["Payment Review"].values)[1], (
+            "receipt.pdf", "2026-11-11", "108000", "VND", "12", "unique_candidate", "invoice.xml",
+            "TEST-REF-A", "unique_candidate", "statement.csv", "CSV, row 4"))
         self.assertEqual(workbook["Issues"].max_row, 2)
         self.assertEqual(workbook["Bank Transactions"].freeze_panes, "B2")
 

@@ -63,8 +63,10 @@ BANK_COLUMNS = {
     "credit": ("credit", "deposit", "deposits", "ghi co", "phat sinh co", "tien vao", "so tien ghi co", "tien ghi co", "co"),
     "balance": ("balance", "running balance", "so du", "so du cuoi"),
 }
+BANK_FIELDS = {alias: field for field, aliases in BANK_COLUMNS.items() for alias in aliases}
 CURRENCY_CODES = {"VND", "USD", "EUR", "GBP", "JPY", "CNY", "KRW", "SGD",
                   "CHF", "AUD", "CAD", "HKD", "THB", "NZD", "MYR", "IDR", "PHP", "TWD"}
+DONG = re.compile(r"\b(?:VNĐ|(?:Vietnamese\s+)?(?:đồng|dong))\b|₫", re.IGNORECASE)
 
 
 def fold(value):
@@ -98,7 +100,7 @@ def parse_amount(value, number_format):
         return finite_decimal(str(value))
     value = value.strip()
     value = re.sub(r"(?i)(?:^|\s)(?:" + "|".join(sorted(CURRENCY_CODES)) + r")(?=\s|$)", "", value)
-    value = re.sub(r"(?i)\b(?:dong|đồng)\b|[₫]", "", value).strip()
+    value = DONG.sub("", value).strip()
     value = re.sub(r"\s+", " ", value)
     if value.startswith("(") and value.endswith(")"):
         value = "-" + value[1:-1].strip()
@@ -129,7 +131,7 @@ def currency_codes(value):
         return set()
     upper = value.upper()
     codes = CURRENCY_CODES.intersection(re.findall(r"\b[A-Z]{3}\b", upper))
-    if re.search(r"(?:^|\W)(?:VNĐ|VIETNAMESE DONG)(?:$|\W)|₫", upper):
+    if DONG.search(upper):
         codes.add("VND")
     return codes
 
@@ -196,11 +198,32 @@ def labeled_values(lines, labels):
     # Match long aliases first, so "Total VAT" cannot count as "Total".
     aliases = sorted(((alias, field) for field, terms in labels.items() for alias in terms),
                      key=lambda item: len(item[0]), reverse=True)
-    for row, line in enumerate(lines, 1):
+
+    def match(text):
         for alias, field in aliases:
-            if value := label_value(line.text, (alias,)):
-                yield row, field, value
-                break
+            if value := label_value(text, (alias,)):
+                return field, value
+        return None
+
+    for row, line in enumerate(lines, 1):
+        current = match(line.text)
+        if not current:
+            continue
+        # Two labeled fields can share a baseline. A gap alone is insufficient:
+        # forms also align a single value far to the right of its label.
+        start = 0
+        for cut, (left, right) in enumerate(zip(line.words, line.words[1:]), 1):
+            height = max(left.y1 - left.y0, right.y1 - right.y0, 1)
+            if right.x0 - left.x1 < 1.5 * height:
+                continue
+            following = match(" ".join(word.value for word in line.words[cut:]))
+            if not following:
+                continue
+            preceding = match(" ".join(word.value for word in line.words[start:cut]))
+            if preceding:
+                yield row, *preceding
+                start, current = cut, following
+        yield row, *current
 
 
 def find_fields(pages, labels):
@@ -371,7 +394,7 @@ def bank_column(value):
     if value is None:
         return None
     flat = fold(str(value).strip())
-    return next((name for name, aliases in BANK_COLUMNS.items() if flat in aliases), None)
+    return BANK_FIELDS.get(flat)
 
 
 def bank_anchors(words):
@@ -520,9 +543,14 @@ def normalized_header(row):
     return [" ".join(fold(str(value)).split()) if value is not None else "" for value in row]
 
 
-def legacy_transactions(header):
-    candidate = [LEGACY_TRANSACTION_COLUMNS.get(value) for value in header]
-    return candidate if {"date", "debit", "credit"} <= set(candidate) else None
+def transaction_columns(header):
+    """Recognize one statement header regardless of the surrounding metadata."""
+    for rules in (LEGACY_TRANSACTION_COLUMNS, BANK_FIELDS):
+        columns = [rules.get(value) for value in header]
+        named = [value for value in columns if value]
+        if {"date", "debit", "credit"} <= set(named) and len(set(named)) == len(named):
+            return columns
+    return None
 
 
 def period_summary(row, source, number_format):
@@ -586,9 +614,7 @@ def table_statement(tables, number_format, default_currency):
                         elif any(isinstance(values[label], date) for label in ("start_date", "end_date")):
                             issues.append(f"Incomplete reconciliation period at {sheet}, row {index}")
                     continue
-                candidate = legacy_transactions(header) or [bank_column(cell) for cell in row]
-                named = [value for value in candidate if value]
-                if {"date", "debit", "credit"} <= set(named) and len(set(named)) == len(named):
+                if candidate := transaction_columns(header):
                     columns = candidate
                 elif columns is not None:
                     values = {column: cell for column, cell in zip(columns, row) if column}

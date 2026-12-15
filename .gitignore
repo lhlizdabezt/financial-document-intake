@@ -21,6 +21,8 @@ __pycache__/
 *.xlsb
 *.zip
 .env
+/tessdata/
+*.traineddata
 
 # Public fixtures generated from fictional records.
 !/docs/synthetic-invoice.png

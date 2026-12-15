@@ -66,7 +66,9 @@ def process_file(path, options):
     if not retry_pdf_image and not any(source["method"] == "tesseract-lstm" for source in methods):
         return result
 
-    fallback_modes = ("3", "6") if kind in {"bank_statement", "unknown"} else ("3",)
+    # A uniform text block can recover labels missed by sparse and automatic
+    # segmentation on receipts and invoices as well as on statements.
+    fallback_modes = ("3", "6")
     if retry_pdf_image:
         fallback_modes = (options.ocr.segmentation, *fallback_modes)
     selected = options.ocr
@@ -102,7 +104,8 @@ def extraction_rank(result):
         required = ("invoice_number", "date", "seller_tax_id", "subtotal", "tax", "total", "currency")
     else:
         count = 0
-        required = ("date", "total", "currency", "document_reference", "transfer_reference")
+        required = ("date", "total", "currency", "document_reference", "invoice_reference",
+                    "transfer_reference")
     # Extra rows can be OCR artifacts. Prefer candidates that pass the field,
     # totals, and balance checks before using extraction completeness.
     completeness = count + sum(fields.get(name) is not None for name in required)
@@ -176,69 +179,97 @@ def ocr_review_issue(page):
     return f"{OCR_REVIEW_PREFIX}{page}"
 
 
-def candidates(records):
-    invoices, transfers = defaultdict(list), defaultdict(list)
-    eligible = []
-    ocr_sources = set()
-    for record in records:
-        ocr_pages = [method["page"] for method in record["methods"]
-                     if method["method"] == "tesseract-lstm"]
-        review_only = {ocr_review_issue(page) for page in ocr_pages}
-        if ocr_pages:
-            review_only.update({OCR_FALLBACK_ISSUE, PDF_IMAGE_FALLBACK_ISSUE})
-            ocr_sources.add(record["source"])
-        if not set(record["issues"]) - review_only:
-            eligible.append(record)
+def match_inputs(record):
+    """Only routine OCR reminders permit a match pending manual review."""
+    pages = [method["page"] for method in record["methods"] if method["method"] == "tesseract-lstm"]
+    allowed = {ocr_review_issue(page) for page in pages}
+    if pages:
+        allowed.update({OCR_FALLBACK_ISSUE, PDF_IMAGE_FALLBACK_ISSUE})
+    return not (set(record["issues"]) - allowed), bool(pages)
 
-    for record in eligible:
-        fields = record["fields"]
+
+def payment_targets(record):
+    fields = record["fields"]
+    source, currency = record["source"], fields.get("currency")
+    if record["kind"] == "invoice":
         reference = reference_number(fields.get("invoice_number"))
-        if record["kind"] == "invoice" and reference:
-            key = reference, fields.get("total"), fields.get("currency")
-            invoices[key].append(record["source"])
-        if record["kind"] == "bank_statement" and fields.get("currency"):
-            for row in fields.get("transactions", []):
-                if row["reference"] and row["debit"]:
-                    key = row["reference"].strip().upper(), row["debit"], fields["currency"]
-                    location = {name: value for name, value in row["evidence"].items()
-                                if name != "min_word_confidence"}
-                    transfers[key].append({"source": record["source"], **location})
+        if reference:
+            yield ("invoice_reference", reference, fields.get("total"), currency), source
+    elif record["kind"] == "bank_statement":
+        for row in fields.get("transactions", []):
+            reference = str(row.get("reference") or "").strip().upper()
+            if reference and row["debit"] and row["debit"] > 0:
+                location = {name: value for name, value in row["evidence"].items()
+                            if name != "min_word_confidence"}
+                yield ("transfer_reference", reference, row["debit"], currency), {"source": source, **location}
 
-    proposals = []
-    proposals_by_reference = defaultdict(list)
-    for record in eligible:
+
+def reconcile(records):
+    """Return exact proposals and a review entry for every supporting record."""
+    targets, blocked = defaultdict(list), set()
+    references, ocr_sources, eligible = set(), set(), set()
+    for record in records:
+        available, uses_ocr = match_inputs(record)
+        if uses_ocr:
+            ocr_sources.add(record["source"])
+        if available:
+            eligible.add(record["source"])
+        for key, target in payment_targets(record):
+            if available:
+                targets[key].append(target)
+                references.add(key[:2])
+            else:
+                blocked.add(key)
+
+    proposals, review = [], []
+    by_target = defaultdict(list)
+    for record in records:
         if record["kind"] != "supporting_document":
             continue
-        fields = record["fields"]
+        source, fields = record["source"], record["fields"]
         amount, currency = fields.get("total"), fields.get("currency")
-        if amount is None or amount <= 0 or not currency:
-            continue
-        invoice = reference_number(fields.get("invoice_reference"))
-        transfer = str(fields.get("transfer_reference") or "").strip().upper()
-        for by, reference, index in (
-            ("invoice_reference", invoice, invoices),
-            ("transfer_reference", transfer, transfers),
+        summary = {"source": source}
+        review.append(summary)
+        for by, reference, column in (
+            ("invoice_reference", reference_number(fields.get("invoice_reference")), "invoice_status"),
+            ("transfer_reference", str(fields.get("transfer_reference") or "").strip().upper(), "debit_status"),
         ):
-            key = reference, amount, currency
-            found = index.get(key)
-            if not found:
-                continue
-            source = record["source"]
-            target = found[0]["source"] if isinstance(found[0], dict) else found[0]
-            if len(found) > 1:
-                status = "ambiguous"
-            elif source in ocr_sources or target in ocr_sources:
-                status = "ocr_review_needed"
+            key = by, reference, amount, currency
+            if not reference:
+                summary[column] = "missing_reference"
+            elif source not in eligible or amount is None or amount <= 0 or not currency:
+                summary[column] = "check_support"
+            elif key not in targets:
+                if key in blocked:
+                    summary[column] = "check_target"
+                elif (by, reference) in references:
+                    summary[column] = "amount_or_currency_differs"
+                else:
+                    summary[column] = "no_candidate"
             else:
-                status = "unique_candidate"
-            proposal = {"source": source, "matched_by": by, "status": status, "targets": found}
-            proposals.append(proposal)
-            proposals_by_reference[by, key].append(proposal)
-    for related in proposals_by_reference.values():
-        if len(related) > 1:
-            for proposal in related:
+                found = targets[key]
+                target = found[0]["source"] if isinstance(found[0], dict) else found[0]
+                if len(found) > 1:
+                    status = "ambiguous"
+                elif source in ocr_sources or target in ocr_sources:
+                    status = "ocr_review_needed"
+                else:
+                    status = "unique_candidate"
+                proposal = {"source": source, "matched_by": by, "status": status, "targets": found}
+                proposals.append(proposal)
+                by_target[key].append((proposal, summary, column))
+
+    # A later receipt can turn an apparently unique proposal into an ambiguous one.
+    for related in by_target.values():
+        for proposal, summary, column in related:
+            if len(related) > 1:
                 proposal["status"] = "ambiguous"
-    return proposals
+            summary[column] = proposal["status"]
+    return proposals, review
+
+
+def candidates(records):
+    return reconcile(records)[0]
 
 
 def scan_paths(source):
@@ -297,8 +328,9 @@ def build_report(source, options):
     for record in records:
         record["status"] = "review_needed" if record["issues"] else "candidate"
 
+    proposals, review = reconcile(records)
     return {"schema_version": 1, "stage": "review_required", "documents": records,
-            "proposed_matches": candidates(records)}
+            "proposed_matches": proposals, "payment_review": review}
 
 
 def encode_decimal(value):

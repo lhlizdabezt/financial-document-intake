@@ -1,12 +1,14 @@
 # Financial Document Intake
 
-This Python tool reads purchase invoices, payment records, and bank statements locally. Tesseract's long short-term memory (LSTM) model reads scans. The program extracts labeled fields, checks totals and balances with decimal arithmetic, and proposes links between documents. Review the results in Excel or use the JSON report in a local application.
+This Python tool reads purchase invoices, supporting documents, and bank statements locally. It uses Tesseract's long short-term memory (LSTM) model to recognize text in scans. It checks amounts with decimal arithmetic and shows each receipt alongside its possible invoice and bank debit in Excel or JSON.
 
 ![Local document review workflow](docs/document-review.svg)
 
-Download the [synthetic PDFs](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-inputs.zip) and the [Excel review workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.xlsx) for a worked example covering one invoice, one payment receipt, and a two-transaction bank statement. Each PDF has a partial text layer. Tesseract recovers the remaining fields from the page image.
+## Worked example
 
-![Synthetic bank statement with separate debit, credit, and running-balance columns](docs/synthetic-statement.png)
+A receipt for 108,000 VND refers to invoice 12 and transfer TEST-REF-A. The invoice shows 100,000 VND before tax and 8,000 VND in value-added tax (VAT). The statement shows a debit of 108,000 VND with that transfer reference. Its second row is a credit, which the tool excludes from payment proposals.
+
+[Sample PDFs](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-inputs.zip) | [Excel workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.xlsx) | [JSON report](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.json)
 
 <table>
   <tr>
@@ -19,80 +21,83 @@ Download the [synthetic PDFs](https://github.com/lhlizdabezt/financial-document-
   </tr>
 </table>
 
-## Inputs and outputs
+![Synthetic bank statement with separate debit, credit, and running balance columns](docs/synthetic-statement.png)
 
-| Input | Expected structure | Review output |
-| --- | --- | --- |
-| Vietnamese e-invoice XML | Structured invoice XML with a DLHDon element | Invoice identity, dates, currency, parties, subtotal, VAT, total, and any available VAT groups |
-| Invoice or supporting-document PDF, JPEG, PNG, TIFF, or BMP | One invoice, payment receipt, payment voucher, delivery note, purchase order, or similar document | Labeled fields with source page and line numbers |
-| Bank statement PDF or image | Statement title or balance labels and separate date, debit, and credit columns | Candidate transactions with source page and line numbers, opening and closing balance checks, and per-row checks when available |
-| Bank statement CSV or XLSX | Date, Debit, and Credit headers, with optional Description, Reference, and Balance columns | Candidate transactions with sheet or CSV row numbers |
-| Unrecognized input | Unsupported title, schema, or layout | Review flag when the format is supported, with successful documents in the same batch retained |
+## Run the example on Windows
 
-Use one logical document per file. A multi-page PDF or TIFF can contain one logical document. For bank CSV and XLSX, put Currency, Opening Balance, and Closing Balance in two-cell rows. Vietnamese reconciliation workbooks can supply separate transaction and period-summary sheets using named deposit, withdrawal, date, and reference columns. The intake checks each period's balances, row count, and movement totals. Use a separate file for each account statement. Text dates accept ISO format or day-first dates with a four-digit year. Excel date cells are accepted directly. Monetary strings follow the selected number format and are serialized as decimal strings in JSON.
-
-## Run locally
-
-1. Install Python 3.12 or later, then create an environment in the repository.
+1. Install Python 3.12 or later and [Tesseract 5](https://tesseract-ocr.github.io/tessdoc/Installation.html). Make sure `tesseract --version` works in PowerShell. From the repository folder, create an environment and install the Python packages.
 
    ~~~powershell
    python -m venv .venv
    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
    ~~~
 
-2. For images and scanned PDFs, install Tesseract 5 on your PATH. The tool uses the installed Vietnamese and English models by default. If both are installed, it uses <code>vie+eng</code>. Select a specific model with <code>--ocr-language vie</code> or <code>--ocr-language eng</code>. Install <code>osd</code> for orientation detection, or use the rotation setting below. Use <code>tesseract --list-langs</code> to check the available models. Pass <code>--tessdata-dir</code> if your models are stored elsewhere. [Tesseract installation and model documentation](https://tesseract-ocr.github.io/tessdoc/)
-
-3. Point the command at a single file or an input directory. Use a fresh report name outside the source folder on a local filesystem that supports hard links, such as NTFS.
+2. For a reproducible OCR setup, run the optional [model installer](tools/install_ocr_models.py). It downloads English, Vietnamese, and orientation data from a [pinned Tesseract revision](https://github.com/tesseract-ocr/tessdata_best/tree/e12c65a915945e4c28e237a9b52bc4a8f39a0cec). It checks the SHA-256 digest of each download and preserves existing files. If you already have suitable models, skip this step and omit `--tessdata-dir` to use the system installation.
 
    ~~~powershell
-   .\.venv\Scripts\python.exe -m intake "C:\private\purchase-invoices" --output "C:\private\review\invoices.xlsx" --tessdata-dir "C:\tools\tessdata"
-   .\.venv\Scripts\python.exe -m intake "C:\private\statements" --output "C:\private\review\bank.json" --default-currency VND
+   .\.venv\Scripts\python.exe .\tools\install_ocr_models.py
+   tesseract --tessdata-dir .\tessdata --list-langs
    ~~~
 
-   Use <code>--number-format en-US</code> for US-style monetary strings. If the source contains no currency label, set <code>--default-currency</code> only when the source batch shares that currency. If fields remain missing in a PDF with damaged text, rerun it with <code>--force-pdf-ocr</code>. Start a separate batch with <code>--rotation 90</code>, <code>180</code>, or <code>270</code> for pages that need a known clockwise rotation. Use <code>--document-kind bank_statement</code> for a batch of known statement pages with unrecognized titles.
+3. Save the sample ZIP in the repository folder. Extract the three fictional PDFs and create a workbook. Each PDF contains a partial text layer, so the reader retries extraction from the page image.
 
-4. Check **Issues** first. In **Field Evidence** and **Bank Transactions**, sort **Minimum OCR Word Score** from lowest to highest. Compare each flagged line with the original page. Then review VAT groups, period totals, and proposed matches. For spreadsheets, the evidence identifies the sheet and row. Excel stores amounts and references as text to preserve decimal values and leading zeros.
+   ~~~powershell
+   Expand-Archive .\synthetic-inputs.zip -DestinationPath .\input
+   .\.venv\Scripts\python.exe -m intake .\input --output .\output\review.xlsx --tessdata-dir .\tessdata
+   ~~~
 
-## Try the sample
+4. Open **Issues** and compare flagged values with the source pages. In **Field Evidence** and **Bank Transactions**, sort **Minimum OCR Word Score** in ascending order. Then open **Payment Review** to compare the invoice and debit references. **Proposed Matches** lists individual candidates and their locations.
 
-Download [synthetic-inputs.zip](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-inputs.zip) to the repository folder. Run the two commands below with the environment from step 1.
+The example produced 15 field locations, two transactions, and two proposals marked `ocr_review_needed` with Tesseract 5.5.3 and the Vietnamese and English models. Rerun with `--min-ocr-score 100` and a different output name to see the stricter cutoff withhold both proposals. Results can vary by model and layout.
+
+## Process another batch
+
+Use one logical document per file, including multi-page PDFs or TIFFs. Put related files in the same directory. Keep source files and reports private, outside the repository. Choose a new report name each time on a filesystem that supports hard links, such as NTFS. The reader scans subfolders and leaves existing reports in place.
 
 ~~~powershell
-Expand-Archive .\synthetic-inputs.zip -DestinationPath .\input
-.\.venv\Scripts\python.exe -m intake .\input --output .\output\review.xlsx
+.\.venv\Scripts\python.exe -m intake "C:\private\batch" --output "C:\private\review\batch.json" --tessdata-dir .\tessdata
 ~~~
 
-The [sample workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.xlsx) and [JSON report](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.json) contain 15 field locations and two bank transactions. The receipt refers to a 108,000 VND invoice and the debit for the same amount. Both proposed matches carry the status `ocr_review_needed`. OCR output can vary by engine and language model.
+| Input | Expected structure | What the reader checks |
+| --- | --- | --- |
+| Vietnamese e-invoice XML | A DLHDon element with header and body | Seller tax ID, series, invoice number, subtotal, VAT groups, and total |
+| Invoice or supporting record in PDF, JPEG, PNG, TIFF, or BMP | English or Vietnamese labels on an invoice, receipt, payment voucher, delivery note, or purchase order | Dates, amounts, currency, parties, and references |
+| Scanned or text-based bank statement | Date, debit, and credit columns with opening and closing balances | Transaction order, running balances when available, and the final balance |
+| Bank CSV or XLSX | Date, Debit, and Credit headers, with optional Description, Reference, and Balance columns | Amounts and balances by source row, plus period totals for supported Vietnamese reconciliation workbooks |
 
-To see the effect of a stricter review setting, run the same batch with `--min-ocr-score 100` and a new output name. With Tesseract 5.5.3 and the Vietnamese model, the sample retained all extracted values and withheld both proposals.
+CSV exports can use commas, semicolons, or tabs. The reader checks the transaction header even when balance rows have fewer columns. Use a separate statement per account. Enter Currency, Opening Balance, and Closing Balance in two-cell rows. Dates can be Excel date cells, ISO dates, or day-first dates with four-digit years. Use `--number-format en-US` for amounts such as `1,234.50`. The default is `vi-VN`. Set `--default-currency VND` only when all unlabeled values in the batch use that currency. JSON stores amounts as decimal strings. Excel preserves monetary values and reference numbers as text.
 
-## Review logic
+## Read the payment review
 
-- **Missing titles** trigger a check for groups of English or Vietnamese field labels. For example, a subtotal, tax, total, and seller tax ID suggest an invoice. The tool flags inferred types for review and excludes them from payment proposals. Conflicting clues leave the type unknown.
-- **Invoice identity** uses seller tax ID, series, and invoice number. For common Vietnamese layouts, the tool can read an invoice number near its series and distinguish a generic tax code in the seller block from a tax code in the buyer block. Repeated source bytes and repeated identities are surfaced for review.
-- **Invoice totals** compare subtotal plus VAT with the stated total. When the XML supplies VAT groups, group amounts are checked against the corresponding invoice totals.
-- **Statement balances** compare the opening balance plus credits minus debits with the closing balance. Running balances and ascending transaction dates are checked when the source layout supplies them. Conflicting currency codes on statement amounts block payment-match proposals, even when the arithmetic balances.
-- **Supporting records** propose a match when the invoice or transfer reference, amount, and currency agree with a candidate in the same batch and the records pass the relevant field checks. Conflicting currency codes within an invoice or supporting document prevent a proposal. A proposal is marked `ambiguous` when a supporting record has multiple possible targets or multiple supporting records point to the same target. Otherwise, proposals that rely on OCR are marked `ocr_review_needed`. Keep related files in one input folder if cross-document proposals are needed.
-- **PDF text layers** are checked first. If extraction or reconciliation needs review and an image covers at least half the page, intake retries those pages with local OCR. It keeps the original result when the model is unavailable or the retry yields no stronger candidate.
-- **OCR layout** uses geometric rows to preserve bank columns and Tesseract lines to separate adjacent text blocks. For scans with extraction or balance issues, the tool can retry with different page segmentation modes. It favors results that pass validation before considering how many fields or rows were extracted.
-- **OCR scores** summarize the page median and the lowest word score on each extracted field line or transaction row. The minimum includes labels and descriptions. If any scored line falls below 60, the tool flags that line and withholds proposals involving the entire document. Set `--min-ocr-score` to an integer from 0 to 100 to adjust the cutoff. Scores help prioritize review and do not measure the probability that a value is correct. Every OCR page still requires review. JSON records the line score as `min_word_confidence` in the corresponding evidence object. Native text and structured input have no OCR score.
+Each supporting record gets one row in **Payment Review**. In JSON, `payment_review` contains `invoice_status` and `debit_status` for the same source file. Invoice numbers ignore leading zeros when entirely numeric. Transfer references preserve leading zeros. Both comparisons require the same amount and currency.
 
-The tool reads local files and starts a local OCR process. The reports contain extracted financial values, references, source filenames, and hashes. Store them with the original records and keep those files outside version control. The source repository uses synthetic examples and tests.
+| Status | What to check |
+| --- | --- |
+| `unique_candidate` | One eligible target matched. Check its source and date before using the result. |
+| `ocr_review_needed` | At least one side used OCR. Verify the page image. |
+| `ambiguous` | Multiple targets match or two supporting records point to one target. Review **Proposed Matches**. |
+| `missing_reference` | The supporting record lacks the corresponding reference. |
+| `check_support` | Check the supporting record for validation issues, missing currency, or a nonpositive amount. |
+| `check_target` | An exact target failed a review check. Look in **Issues**. |
+| `amount_or_currency_differs` | Another eligible record has the reference but a different amount or currency. |
+| `no_candidate` | The batch has no qualifying invoice or debit for that reference. |
+
+All proposals require human review. Check partial payments, combined payments, refunds, and foreign exchange manually. The tool never posts entries to a ledger.
 
 ## Common questions
 
-**What happens to a distorted scan or unfamiliar bank layout?** The report flags extraction errors, missing fields, and reconciliation issues. Use an upright, sufficiently sharp crop and compare extracted fields against the page. Split combined documents before intake.
+**What if the title or a field is missing?** The reader can infer the type from a group of labels. It flags inferred types, conflicting fields, repeat files, and duplicate invoice identities. It withholds matches for inferred types, conflicting fields, and duplicate invoice identities. It skips repeated copies of identical files. A wide gap can separate two labeled fields on one line. Both fields retain the original row number. For a damaged PDF text layer, try `--force-pdf-ocr`. To specify a known statement layout, use `--document-kind bank_statement`.
 
-**What if a valid payment covers several invoices?** The current match rule handles one exact amount and reference at a time. Review bulk payments, partial payments, refunds, renumbered files, and foreign exchange manually.
+**How does OCR handle uncertain text?** The reader can retry page segmentation and favors candidates that pass validation. It uses both installed languages when available. Select one with `--ocr-language vie` or `--ocr-language eng`. For a known clockwise rotation, set `--rotation` to 90, 180, or 270.
 
-**Which output should I use?** Choose `.xlsx` for manual review in Excel and `.json` for another program. Both outputs are drafts. The tool does not post transactions to an accounting system.
+**What does a low score mean?** The lowest word score on each extracted line includes labels and descriptions. Any score below the cutoff blocks proposals involving that document. Use `--min-ocr-score` from 0 to 100, with a default of 60. The score prioritizes manual checks and does not estimate the probability of a correct transcription.
 
-**What do the exit codes mean?** Exit 0 means the draft report was saved and files were readable. Exit 1 means saving failed. Exit 2 means invalid invocation or at least one unreadable document. When a report was saved, check its issues regardless of the exit code.
+**What do the exit codes mean?** Exit 0 means the draft was saved and all files were readable. Exit 1 means the report could not be saved. Exit 2 means invalid arguments or at least one unreadable input. Always review a saved report for issues.
 
 ## Verify
 
 ~~~powershell
-python -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ~~~
 
-The tests build their own e-invoice XML, receipt PDFs, bank statements, and scan images. They check debit and credit parsing, dates, duplicate handling, failed inputs, match proposals, currency conflicts, and spreadsheet round-tripping. The OCR tests cover image files, raster PDFs, and PDFs with a partial text layer. They require Tesseract and either the English or Vietnamese model. Compare results against the original documents when reviewing a new layout.
+Tests create fictional XML, PDF, image, CSV, and Excel inputs. They cover two-column forms, missing labels, conflicting currencies, duplicate records, ambiguous matches, and spreadsheet round-tripping. OCR tests require Tesseract and an installed English or Vietnamese model. The model setup tests use in-memory responses.
