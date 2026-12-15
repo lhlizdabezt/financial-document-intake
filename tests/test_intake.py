@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -16,11 +17,12 @@ from unittest.mock import patch
 
 import pymupdf
 from openpyxl import Workbook, load_workbook
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from intake.__main__ import candidates, process_file, process_pages, reconcile
 from intake.extract import currency_codes, parse_amount, parse_date
-from intake.readers import DocumentReadError, Line, OCR, Page, Word, deskew_angle, statement_delimiter
+from intake.readers import (DocumentReadError, Line, OCR, Page, Word, correct_lighting,
+                            deskew_angle, statement_delimiter)
 from intake.workbook import describe_method, save_workbook
 
 
@@ -93,6 +95,14 @@ def rasterize_first_page(pdf, image):
         doc[0].get_pixmap(dpi=300).save(image)
 
 
+def shaded_page(page):
+    """Simulate faded print and a wide shadow across the middle of the page."""
+    profile = bytes(round(155 + 96 * math.cos(math.tau * x / page.width))
+                    for x in range(page.width))
+    light = Image.frombytes("L", (page.width, 1), profile).resize(page.size)
+    return ImageChops.multiply(page.point(lambda value: 85 + 170 * value / 255), light)
+
+
 def pdf_with_partial_text(original, output, title):
     with pymupdf.open(original) as source, pymupdf.open() as destination:
         original_page = source[0]
@@ -126,6 +136,75 @@ class IntakeTests(unittest.TestCase):
 
     def read_report(self):
         return json.loads(self.report.read_text(encoding="utf-8"))
+
+    def test_lighting_correction_skips_small_even_and_underexposed_inputs(self):
+        for level in (0, 60, 220, 255):
+            self.assertIsNone(correct_lighting(Image.new("L", (800, 400), level)))
+        self.assertIsNone(correct_lighting(shaded_page(Image.new("L", (96, 90), 255))))
+        self.assertIsNone(correct_lighting(shaded_page(Image.new("L", (800, 400), 40))))
+        page = Image.new("L", (800, 400), 255)
+        ImageDraw.Draw(page).rectangle((40, 70, 60, 76), fill=0)
+        self.assertIsNone(correct_lighting(page))
+
+    def test_lighting_correction_preserves_ink_dimensions_and_original_pixels(self):
+        page = Image.new("L", (900, 650), 255)
+        ImageDraw.Draw(page).rectangle((50, 255, 850, 258), fill=0)
+        photo = shaded_page(page)
+        before = photo.tobytes()
+        corrected = correct_lighting(photo)
+        self.assertEqual(photo.tobytes(), before)
+        self.assertEqual(corrected.size, page.size)
+        for x in (75, 450, 825):
+            self.assertGreater(corrected.getpixel((x, 215)), 235)
+            for y in (255, 256, 257):
+                self.assertLess(corrected.getpixel((x, y)), 60)
+
+    def test_lighting_switch_and_review_evidence(self):
+        image = shaded_page(Image.new("L", (900, 450), 255))
+        with patch.object(OCR, "settings", ("tesseract", (), "eng", False)), \
+                patch.object(OCR, "recognize", return_value=[]):
+            for enabled in (True, False):
+                reader = OCR(None, None, False, 90, rotation="0", lighting=enabled)
+                self.assertEqual(reader.run_with_metadata(image)[2], enabled)
+                page = Page(1, "tesseract-lstm", (), lighting_corrected=enabled)
+                options = SimpleNamespace(document_kind=None, number_format="vi-VN", default_currency=None)
+                method = process_pages((page,), options)[-1][0]
+                self.assertEqual("lighting_corrected" in method, enabled)
+                self.assertEqual("lighting corrected" in describe_method(method), enabled)
+
+    @unittest.skipUnless(shutil.which("tesseract"), "Tesseract executable unavailable")
+    def test_shadowed_invoice_receipt_and_bank_statement(self):
+        langs = subprocess.check_output(["tesseract", "--list-langs"], encoding="utf-8").splitlines()
+        if not {"eng", "vie"}.intersection(langs):
+            self.skipTest("Tesseract needs eng or vie trained data")
+        invoice, receipt, statement = (self.root / f"{name}.pdf"
+                                       for name in ("invoice", "receipt", "statement"))
+        text_pdf(invoice, [
+            "VAT Invoice", "Invoice Number: 00000012", "Series: TEST26", "Date: 2026-11-10",
+            "Seller Tax ID: 0000000000", "Subtotal: 100000", "VAT Amount: 8000", "Total: 108000 VND",
+        ])
+        text_pdf(receipt, RECEIPT_LINES)
+        bank_pdf(statement)
+        for source in (invoice, receipt, statement):
+            with pymupdf.open(source) as doc:
+                pixmap = doc[0].get_pixmap(dpi=300, colorspace=pymupdf.csGRAY)
+                page = Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
+                shaded_page(page).save(self.input / (source.stem + ".png"), dpi=(300, 300))
+        self.run_intake()
+        report = self.read_report()
+        bill, evidence, bank = report["documents"]
+        for record in report["documents"]:
+            self.assertTrue(record["methods"][0]["lighting_corrected"])
+            self.assertIn("Compare OCR values with source page 1", record["issues"])
+        self.assertEqual(bill["fields"]["invoice_number"], "00000012")
+        self.assertEqual(evidence["fields"]["total"], "108000")
+        self.assertEqual(evidence["fields"]["transfer_reference"], "TEST-REF-A")
+        rows = bank["fields"]["transactions"]
+        self.assertEqual([(row["debit"], row["credit"]) for row in rows],
+                         [("108000", "0"), ("0", "10000")])
+        self.assertEqual(rows[0]["reference"], "TEST-REF-A")
+        self.assertEqual([item["status"] for item in report["proposed_matches"]],
+                         ["ocr_review_needed", "ocr_review_needed"])
 
     def test_deskew_estimate_preserves_level_sparse_and_dark_pages(self):
         for size, value in [((1100, 500), 255), ((1100, 500), 0), ((90, 80), 255)]:
@@ -480,6 +559,30 @@ class IntakeTests(unittest.TestCase):
                             for proposal in bank_matches))
         self.assertEqual([item["debit_status"] for item in self.read_report()["payment_review"]],
                          ["ambiguous", "ambiguous"])
+
+    def test_exact_blocked_target_prevents_a_false_unique_proposal(self):
+        invoice = {"source": "bill.xml", "kind": "invoice", "methods": [], "issues": [],
+                   "fields": {"invoice_number": "000012", "currency": "VND", "total": Decimal(108000)}}
+        bank = {"source": "bank.csv", "kind": "bank_statement", "methods": [], "issues": [],
+                "fields": {"currency": "VND", "transactions": [
+                    {"reference": "A", "debit": Decimal(108000), "evidence": {"sheet": "CSV", "row": 4}}]}}
+        support = {"source": "receipt.pdf", "kind": "supporting_document", "methods": [], "issues": [],
+                   "fields": {"invoice_reference": "12", "transfer_reference": "A",
+                              "currency": "VND", "total": Decimal(108000)}}
+        records = [support, invoice, bank]
+        uncertain = {"methods": [{"method": "tesseract-lstm", "page": 1}],
+                     "issues": ["Compare OCR values with source page 1", "Low OCR score for total"]}
+        other_bill = {**invoice, **uncertain, "source": "other-bill.png"}
+        other_bank = {**bank, **uncertain, "source": "other-bank.png"}
+        for blocked in ([other_bill, other_bank], [other_bank, other_bill]):
+            for order in (records + blocked, blocked + records):
+                proposals, review = reconcile(order)
+                self.assertEqual(proposals, [])
+                self.assertEqual(review, [{"source": "receipt.pdf", "invoice_status": "check_target",
+                                           "debit_status": "check_target"}])
+        # A different total cannot block the exact eligible target.
+        other_bill["fields"] = {**invoice["fields"], "total": Decimal(125000)}
+        self.assertEqual(len(candidates([*records, other_bill])), 2)
 
     def test_review_workbook_preserves_values_evidence_and_literal_text(self):
         self.report = self.root / "review.xlsx"

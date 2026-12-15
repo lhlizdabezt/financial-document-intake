@@ -124,6 +124,8 @@ def process_pages(pages, options):
         if page.method == "tesseract-lstm":
             issues.append(ocr_review_issue(page.number))
             source["median_word_confidence"] = confidence
+            if page.lighting_corrected:
+                source["lighting_corrected"] = True
             if page.deskew_degrees_ccw:
                 source["deskew_degrees_ccw"] = page.deskew_degrees_ccw
         if not page.lines:
@@ -241,10 +243,12 @@ def reconcile(records):
                 summary[column] = "missing_reference"
             elif source not in eligible or amount is None or amount <= 0 or not currency:
                 summary[column] = "check_support"
+            elif key in blocked:
+                # An exact but unreliable second record makes the apparent
+                # single eligible match unsafe to propose.
+                summary[column] = "check_target"
             elif key not in targets:
-                if key in blocked:
-                    summary[column] = "check_target"
-                elif (by, reference) in references:
+                if (by, reference) in references:
                     summary[column] = "amount_or_currency_differs"
                 else:
                     summary[column] = "no_candidate"
@@ -374,6 +378,8 @@ def main(argv=None):
     parser.add_argument("--force-pdf-ocr", action="store_true")
     parser.add_argument("--no-deskew", action="store_true",
                         help="Disable automatic correction of tilted scans before OCR")
+    parser.add_argument("--no-lighting-correction", action="store_true",
+                        help="Disable automatic correction of uneven lighting before OCR")
     parser.add_argument("--rotation", choices=("auto", "0", "90", "180", "270"), default="auto",
                         help="Clockwise scan rotation in degrees, or Tesseract auto orientation")
     parser.add_argument("--ocr-timeout", type=int, default=90, help="Time limit in seconds for each Tesseract call")
@@ -392,7 +398,8 @@ def main(argv=None):
     if not 0 <= options.min_ocr_score <= 100:
         parser.error("Minimum OCR score must be between 0 and 100")
     options.ocr = OCR(options.ocr_language, options.tessdata_dir, options.force_pdf_ocr,
-                      options.ocr_timeout, options.rotation, deskew=not options.no_deskew)
+                      options.ocr_timeout, options.rotation, deskew=not options.no_deskew,
+                      lighting=not options.no_lighting_correction)
 
     report = build_report(source, options)
     records = report["documents"]

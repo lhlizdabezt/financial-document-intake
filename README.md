@@ -1,6 +1,6 @@
 # Financial Document Intake
 
-This Python tool reads invoices, supporting documents, and bank statements on your computer. It straightens tilted scans and uses Tesseract's long short-term memory (LSTM) model to recognize the text. It checks totals with decimal arithmetic and shows each receipt alongside its possible invoice and bank debit in Excel or JSON.
+This Python tool reads invoices, supporting documents, and bank statements on your computer. It corrects uneven lighting and tilted scans before Tesseract's long short-term memory (LSTM) model recognizes the text. It checks totals with decimal arithmetic and pairs each receipt with possible invoices and bank debits for review in Excel or JSON.
 
 ![Local document review workflow](docs/document-review.svg)
 
@@ -50,6 +50,27 @@ A receipt for 108,000 VND refers to invoice 12 and transfer TEST-REF-A. The invo
 
 The example produced 15 field locations, two transactions, and two proposals marked `ocr_review_needed` with Tesseract 5.5.3 and the Vietnamese and English models. Rerun with `--min-ocr-score 100` and a different output name to see the stricter cutoff withhold both proposals. Results can vary by model and layout.
 
+### Check a shadow across the page
+
+A shadow can hide digits even when the words around them have high OCR scores. Download the [three shaded images](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-shaded.zip). They simulate faded printing and a broad shadow across the same fictional documents. Run the comparison with the models from step 2.
+
+~~~powershell
+Expand-Archive .\synthetic-shaded.zip -DestinationPath .\shaded
+.\.venv\Scripts\python.exe -m intake .\shaded --output .\output\corrected.xlsx --tessdata-dir .\tessdata
+.\.venv\Scripts\python.exe -m intake .\shaded --output .\output\uncorrected.xlsx --tessdata-dir .\tessdata --no-lighting-correction
+~~~
+
+| Result on the three shaded images | Correction off | Correction on |
+| --- | --- | --- |
+| Invoice number | `0000` | `00000012` |
+| Amount paid | Unreadable | 108,000 VND |
+| Bank transactions extracted | 0 | 2 |
+| Payment proposals requiring review | 0 | 2 |
+
+The reader estimates paper brightness across each page and adjusts local contrast when the background varies substantially. Look for **lighting corrected** in the **Documents** sheet or `lighting_corrected` in the JSON page record. Dark graphics can resemble shadows. Compare both reports with the original when checking numbers near a logo or stamp.
+
+These results use the same Tesseract version and models as the PDF example. They describe this test only. [Example workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-shaded-review.xlsx) | [Example JSON](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-shaded-review.json)
+
 ### Check the effect of image alignment
 
 Download the [three tilted scans](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-tilted.zip) of the same fictional documents. The invoice tilts 2.5 degrees clockwise, the receipt 3 degrees counterclockwise, and the statement 4 degrees clockwise. Compare the reports below.
@@ -98,7 +119,7 @@ Each supporting record gets one row in **Payment Review**. In JSON, `payment_rev
 | `ambiguous` | Multiple targets match or two supporting records point to one target. Review **Proposed Matches**. |
 | `missing_reference` | The supporting record lacks the corresponding reference. |
 | `check_support` | Check the supporting record for validation issues, missing currency, or a nonpositive amount. |
-| `check_target` | An exact target failed a review check. Look in **Issues**. |
+| `check_target` | At least one exact match failed a review check. The tool withholds that proposal even if another match passed. Check **Issues**. |
 | `amount_or_currency_differs` | Another eligible record has the reference but a different amount or currency. |
 | `no_candidate` | The batch has no qualifying invoice or debit for that reference. |
 
@@ -120,4 +141,4 @@ All proposals require human review. Check partial payments, combined payments, r
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ~~~
 
-Tests create fictional XML, PDF, image, CSV, and Excel inputs. They cover tilted scans, two-column forms, missing labels, conflicting currencies, duplicate records, ambiguous matches, and spreadsheet round-tripping. OCR tests require Tesseract and an installed English or Vietnamese model. The model setup tests use in-memory responses.
+Tests create fictional XML, PDF, image, CSV, and Excel inputs. They cover shadows, tilted scans, two-column forms, missing labels, conflicting currencies, duplicate records, ambiguous matches, and spreadsheet round-tripping. OCR tests require Tesseract and an installed English or Vietnamese model. Set `$env:TESSDATA_PREFIX = (Resolve-Path .\tessdata).Path` in the test shell to use the pinned models. The model setup tests use in-memory responses.

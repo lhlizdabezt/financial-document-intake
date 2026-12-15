@@ -5,15 +5,17 @@ import io
 import re
 import shutil
 import subprocess
+from bisect import bisect_left
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import cached_property
+from itertools import accumulate
 from pathlib import Path
 from statistics import median
 
 import pymupdf
 from openpyxl import load_workbook
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageMath, ImageOps
 
 from .extract import normalized_header, transaction_columns
 
@@ -55,11 +57,43 @@ class Page:
     ocr_lines: tuple[Line, ...] = ()
     has_large_image: bool = False
     deskew_degrees_ccw: float = 0.0
+    lighting_corrected: bool = False
 
     def median_confidence(self):
         scores = [word.confidence for line in self.lines for word in line.words
                   if word.confidence is not None]
         return round(median(scores), 1) if scores else None
+
+
+def correct_lighting(grayscale):
+    """Return an OCR-sized copy with lighting corrected, or None for a normal scan."""
+    if min(grayscale.size) < 100:
+        return None
+    if max(grayscale.size) > 3200:
+        grayscale = grayscale.copy()
+        grayscale.thumbnail((3200, 3200), reducing_gap=2)
+    sample = grayscale.copy()
+    sample.thumbnail((600, 600), Image.Resampling.BOX)
+    background = sample.filter(ImageFilter.BoxBlur(8))
+    # Compare the fifth and 95th percentiles. Small marks should not trigger
+    # correction. Avoid amplifying noise on mostly dark or underexposed pages.
+    counts = list(accumulate(background.histogram()))
+    low, high = (bisect_left(counts, counts[-1] * fraction) for fraction in (0.05, 0.95))
+    if low < 35 or high < 150 or high - low < 64:
+        return None
+
+    background = background.resize(grayscale.size, Image.Resampling.BILINEAR)
+    result = Image.new("L", grayscale.size)
+    # Scale by local paper brightness and increase contrast around white.
+    # Process strips to bound the memory used by 32-bit intermediates.
+    for top in range(0, grayscale.height, 256):
+        area = (0, top, grayscale.width, min(top + 256, grayscale.height))
+        strip = ImageMath.lambda_eval(
+            lambda p: p["page"] * 383 / (p["paper"] + 1) - 128,
+            page=grayscale.crop(area), paper=background.crop(area),
+        )
+        result.paste(strip.convert("L"), area)
+    return result
 
 
 def deskew_angle(grayscale):
@@ -106,6 +140,7 @@ class OCR:
     segmentation: str = "11"
     retry_pdf_image: bool = False
     deskew: bool = True
+    lighting: bool = True
 
     @cached_property
     def settings(self):
@@ -146,8 +181,14 @@ class OCR:
         return 0
 
     def run(self, image):
+        """Return the words and deskew angle for callers that do not need lighting metadata."""
+        return self.run_with_metadata(image)[:2]
+
+    def run_with_metadata(self, image):
         executable, tessdata_options, language, has_osd = self.settings
-        normalized = ImageOps.autocontrast(ImageOps.grayscale(ImageOps.exif_transpose(image)))
+        grayscale = ImageOps.grayscale(ImageOps.exif_transpose(image))
+        corrected = correct_lighting(grayscale) if self.lighting else None
+        normalized = ImageOps.autocontrast(corrected if corrected is not None else grayscale)
         normalized.thumbnail((3200, 3200), reducing_gap=2)
         image_bytes = self.encode_image(normalized)
         if self.rotation == "auto":
@@ -174,7 +215,7 @@ class OCR:
                 alternative_quality = sum(word.confidence >= 75 for word in alternative)
                 if alternative_quality > 1.25 * quality + 3:
                     words, correction = alternative, angle_correction
-        return words, correction
+        return words, correction, corrected is not None
 
     def recognize(self, executable, image_bytes, tessdata_options, language):
         command = [executable, "stdin", "stdout", "--oem", "1", "--psm", self.segmentation, "--dpi", "300",
@@ -216,7 +257,7 @@ def group_lines(words):
 
 
 def read_ocr_page(number, image, ocr):
-    words, correction = ocr.run(image)
+    words, correction, lighting_corrected = ocr.run_with_metadata(image)
     regions = defaultdict(list)
     for word in words:
         regions[word.ocr_line].append(word)
@@ -224,7 +265,8 @@ def read_ocr_page(number, image, ocr):
     # and field labels apart when unrelated blocks share the same baseline.
     native = tuple(Line(" ".join(word.value for word in region), tuple(region)) for region in
                    sorted(regions.values(), key=lambda group: (group[0].y0, group[0].x0)))
-    return Page(number, "tesseract-lstm", group_lines(words), native, deskew_degrees_ccw=correction)
+    return Page(number, "tesseract-lstm", group_lines(words), native,
+                deskew_degrees_ccw=correction, lighting_corrected=lighting_corrected)
 
 
 def read_pages(path, ocr):

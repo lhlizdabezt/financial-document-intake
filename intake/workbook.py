@@ -136,6 +136,8 @@ def describe_method(method):
         label = f"Page {page}: {label}"
     if (confidence := method.get("median_word_confidence")) is not None:
         label += f" (median confidence {confidence:g})"
+    if method.get("lighting_corrected"):
+        label += " (lighting corrected)"
     if angle := method.get("deskew_degrees_ccw"):
         direction = "counterclockwise" if angle > 0 else "clockwise"
         label += f" (deskewed {abs(angle):g} degrees {direction})"
