@@ -1,6 +1,6 @@
 # Financial Document Intake
 
-This Python tool reads invoices, supporting documents, and bank statements on your computer. It corrects uneven lighting and tilted scans before Tesseract's long short-term memory (LSTM) model recognizes the text. It checks totals with decimal arithmetic and pairs each receipt with possible invoices and bank debits for review in Excel or JSON.
+This Python tool reads invoices, supporting documents, and bank statements locally. It corrects uneven lighting and tilted scans before Tesseract's long short-term memory (LSTM) model reads the page. It compares searchable text with scanned figures, checks totals with decimal arithmetic, and proposes invoice and bank matches for review in Excel or JSON.
 
 ![Local document review workflow](docs/document-review.svg)
 
@@ -49,6 +49,29 @@ A receipt for 108,000 VND refers to invoice 12 and transfer TEST-REF-A. The invo
 4. Open **Issues** and compare flagged values with the source pages. In **Field Evidence** and **Bank Transactions**, sort **Minimum OCR Word Score** in ascending order. Then open **Payment Review** to compare the invoice and debit references. **Proposed Matches** lists individual candidates and their locations.
 
 The example produced 15 field locations, two transactions, and two proposals marked `ocr_review_needed` with Tesseract 5.5.3 and the Vietnamese and English models. Rerun with `--min-ocr-score 100` and a different output name to see the stricter cutoff withhold both proposals. Results can vary by model and layout.
+
+### Check a searchable PDF against its scan
+
+An invoice can balance even when the searchable text contains the wrong invoice number. Download the [conflicting PDFs](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-conflict.zip) and [matching PDFs](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-clean.zip). Both sets show the same three fictional pages. Only the searchable text differs.
+
+~~~powershell
+Expand-Archive .\synthetic-conflict.zip -DestinationPath .\conflict
+Expand-Archive .\synthetic-clean.zip -DestinationPath .\clean
+.\.venv\Scripts\python.exe -m intake .\conflict --output .\output\conflict.xlsx --tessdata-dir .\tessdata
+.\.venv\Scripts\python.exe -m intake .\clean --output .\output\clean.xlsx --tessdata-dir .\tessdata
+~~~
+
+| Field | Visible on both scans | Searchable text in the conflicting set |
+| --- | --- | --- |
+| Invoice number | `00000012` | `00000017` |
+| Receipt references | `12` and `TEST-REF-A` | `17` and `TEST-REF-X` |
+| Bank debit reference | `TEST-REF-A` | `TEST-REF-X` |
+
+The same models flagged four differences across the three files and withheld both proposals. The matching set produced two proposals for manual review. See the [conflict workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-conflict-review.xlsx) or [JSON report](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-conflict-review.json).
+
+When the text passes validation and a single image covers at least half a PDF page, the reader runs OCR on the rendered page. It compares dates, amounts, currency, identifiers, and ordered bank rows across the document. Names and transaction descriptions are outside this check. The report keeps the extracted text values. **Issues** lists discrepancies for comparison against the visible original.
+
+Look for **OCR comparison** in **Documents** or `pdf_image_check` in JSON. The document result appears on each checked page. Only `agree` allows proposals, subject to all other checks. A mismatch (`conflict`), uncertain OCR (`uncertain`), or an unavailable model or timeout (`unavailable`) holds proposals. Partial text layers can still fall back to OCR. The `--force-pdf-ocr` option reads only the rendered page and skips the comparison.
 
 ### Check a shadow across the page
 
@@ -141,4 +164,4 @@ All proposals require human review. Check partial payments, combined payments, r
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ~~~
 
-Tests create fictional XML, PDF, image, CSV, and Excel inputs. They cover shadows, tilted scans, two-column forms, missing labels, conflicting currencies, duplicate records, ambiguous matches, and spreadsheet round-tripping. OCR tests require Tesseract and an installed English or Vietnamese model. Set `$env:TESSDATA_PREFIX = (Resolve-Path .\tessdata).Path` in the test shell to use the pinned models. The model setup tests use in-memory responses.
+Tests create fictional XML, PDF, image, CSV, and Excel inputs. They cover conflicting PDF text layers, shadows, tilted scans, two-column forms, missing labels, conflicting currencies, duplicate records, ambiguous matches, and spreadsheet round-tripping. OCR tests require Tesseract and an installed English or Vietnamese model. Set `$env:TESSDATA_PREFIX = (Resolve-Path .\tessdata).Path` in the test shell to use the pinned models. The model setup tests use in-memory responses.

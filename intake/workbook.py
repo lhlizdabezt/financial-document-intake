@@ -136,6 +136,8 @@ def describe_method(method):
         label = f"Page {page}: {label}"
     if (confidence := method.get("median_word_confidence")) is not None:
         label += f" (median confidence {confidence:g})"
+    if check := method.get("pdf_image_check"):
+        label += f" (OCR comparison: {check})"
     if method.get("lighting_corrected"):
         label += " (lighting corrected)"
     if angle := method.get("deskew_degrees_ccw"):

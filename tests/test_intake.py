@@ -19,7 +19,7 @@ import pymupdf
 from openpyxl import Workbook, load_workbook
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
-from intake.__main__ import candidates, process_file, process_pages, reconcile
+from intake.__main__ import candidates, pdf_disagreements, process_file, process_pages, reconcile
 from intake.extract import currency_codes, parse_amount, parse_date
 from intake.readers import (DocumentReadError, Line, OCR, Page, Word, correct_lighting,
                             deskew_angle, statement_delimiter)
@@ -503,6 +503,96 @@ class IntakeTests(unittest.TestCase):
         self.assertNotIn("total", fields)
         self.assertIn("Missing or invalid total", issues)
         self.assertEqual(methods, [{"page": 1, "method": "pdf-text"}])
+
+    def searchable_receipt(self, rendered):
+        page = Page(1, "pdf-text", tuple(Line(text, ()) for text in RECEIPT_LINES),
+                    has_large_image=True)
+        options = SimpleNamespace(document_kind=None, number_format="vi-VN", default_currency=None,
+                                  ocr=OCR(None, None, False, 90))
+        with patch("intake.__main__.read_pages", side_effect=[(page,), rendered]) as reader:
+            kind, fields, evidence, issues, methods = process_file(self.input / "receipt.pdf", options)
+        self.assertTrue(reader.call_args.args[1].retry_pdf_image)
+        return {"source": "receipt.pdf", "kind": kind, "fields": fields,
+                "evidence": evidence, "methods": methods, "issues": issues}
+
+    def test_unavailable_pdf_image_check_preserves_text_and_blocks_matches(self):
+        for error in (DocumentReadError("No model"), subprocess.TimeoutExpired("tesseract", 90)):
+            receipt = self.searchable_receipt(error)
+            self.assertEqual(receipt["fields"]["transfer_reference"], "TEST-REF-A")
+            self.assertEqual(receipt["methods"][0]["pdf_image_check"], "unavailable")
+            self.assertEqual(reconcile([receipt])[1][0]["debit_status"], "check_support")
+
+    def test_low_score_in_matching_image_holds_searchable_receipt(self):
+        page = Page(1, "tesseract-lstm", tuple(Line(text, (Word(text, 0, 0, 10, 10, 52),))
+                                              for text in RECEIPT_LINES))
+        receipt = self.searchable_receipt((page,))
+        self.assertEqual(receipt["methods"][0]["pdf_image_check"], "uncertain")
+        self.assertTrue(any("Low OCR score for total" in issue for issue in receipt["issues"]))
+        self.assertEqual(reconcile([receipt])[1][0]["invoice_status"], "check_support")
+
+    def test_matching_image_requires_review_and_keeps_text_line_evidence(self):
+        page = Page(1, "tesseract-lstm", tuple(Line(text, (Word(text, 0, 0, 10, 10, 98),))
+                                              for text in RECEIPT_LINES))
+        receipt = self.searchable_receipt((page,))
+        invoice = {"source": "bill.xml", "kind": "invoice", "methods": [], "issues": [],
+                   "fields": {"invoice_number": "000012", "currency": "VND", "total": Decimal(108000)}}
+        self.assertEqual(receipt["methods"][0]["pdf_image_check"], "agree")
+        self.assertEqual(receipt["evidence"]["total"], {"page": 1, "line": 6})
+        self.assertEqual(candidates([receipt, invoice])[0]["status"], "ocr_review_needed")
+
+    def test_pdf_image_check_distinguishes_missing_fields_and_identifiers(self):
+        original = ("invoice", {"invoice_number": "0012", "total": Decimal("10.00")})
+        comparison = ("invoice", {"invoice_number": "12", "total": Decimal("10"), "series": "A"})
+        self.assertEqual(list(pdf_disagreements(original, comparison)), ["invoice_number", "series"])
+        self.assertEqual(list(pdf_disagreements(original, ("unknown", {}))), ["document type"])
+        row = {"reference": "A", "debit": Decimal("10"), "credit": Decimal("0")}
+        statement = ("bank_statement", {"transactions": [row]})
+        changed = ("bank_statement", {"transactions": [{**row, "reference": "B", "debit": Decimal("15")}]})
+        self.assertEqual(list(pdf_disagreements(statement, changed)),
+                         ["transaction 1 reference", "transaction 1 debit"])
+        self.assertEqual(list(pdf_disagreements(statement, ("bank_statement", {"transactions": []}))),
+                         ["transaction count"])
+
+    @unittest.skipUnless(shutil.which("tesseract"), "Tesseract executable unavailable")
+    def test_hidden_pdf_references_that_balance_but_disagree_with_visible_scan(self):
+        available = subprocess.check_output(["tesseract", "--list-langs"], encoding="utf-8").splitlines()
+        language = next((name for name in ("eng", "vie") if name in available), None)
+        if not language:
+            self.skipTest("Tesseract needs English or Vietnamese trained data")
+        invoice = ["VAT Invoice", "Invoice Number: 00000012", "Series: TEST26", "Date: 2026-11-10",
+                   "Seller Tax ID: 0000000000", "Subtotal: 100000", "VAT Amount: 8000", "Total: 108000 VND"]
+        text_pdf(self.root / "invoice.pdf", invoice)
+        text_pdf(self.root / "receipt.pdf", RECEIPT_LINES)
+        bank_pdf(self.root / "statement.pdf")
+        for filename in ("invoice.pdf", "receipt.pdf", "statement.pdf"):
+            with pymupdf.open(self.root / filename) as original, pymupdf.open() as output:
+                source = original[0]
+                page = output.new_page(width=source.rect.width, height=source.rect.height)
+                page.insert_image(page.rect, pixmap=source.get_pixmap(dpi=300))
+                for block in source.get_text("dict")["blocks"]:
+                    for line in block["lines"]:
+                        for span in line["spans"]:
+                            text = span["text"].replace("00000012", "00000017")
+                            text = text.replace("Reference: 12", "Reference: 17").replace("TEST-REF-A", "TEST-REF-X")
+                            page.insert_text(span["origin"], text, fontsize=span["size"], render_mode=3)
+                output.save(self.input / filename)
+        self.run_intake("--ocr-language", language)
+        report = self.read_report()
+        bill, receipt, statement = report["documents"]
+        self.assertEqual(bill["fields"]["invoice_number"], "00000017")
+        self.assertEqual(receipt["fields"]["invoice_reference"], "17")
+        self.assertEqual(statement["fields"]["transactions"][0]["reference"], "TEST-REF-X")
+        for record, field in ((bill, "invoice_number"), (receipt, "transfer_reference"),
+                              (statement, "transaction 1 reference")):
+            self.assertEqual(record["methods"][0]["pdf_image_check"], "conflict")
+            self.assertIn(f"PDF text and OCR disagree on {field}", record["issues"])
+        self.assertEqual(report["proposed_matches"], [])
+        with io.BytesIO() as stream:
+            save_workbook(report, stream)
+            workbook = load_workbook(stream)
+            self.addCleanup(workbook.close)
+            self.assertIn("OCR comparison: conflict", workbook["Documents"]["U2"].value)
+            self.assertEqual(workbook["Payment Review"]["I2"].value, "check_support")
 
     def test_ocr_candidates_are_separate_from_conflicting_candidates(self):
         invoice = {

@@ -49,6 +49,58 @@ def reference_number(value):
     return (value.lstrip("0") or "0") if value.isdigit() else value
 
 
+PDF_CHECK_FIELDS = {
+    "invoice": ("invoice_number", "series", "date", "seller_tax_id", "buyer_tax_id",
+                "subtotal", "tax", "total", "currency"),
+    "supporting_document": ("date", "document_reference", "invoice_reference",
+                            "transfer_reference", "total", "currency"),
+    "bank_statement": ("opening_balance", "closing_balance", "currency"),
+}
+
+
+def pdf_disagreements(native, rendered):
+    """Compare parsed values without normalizing away leading zeros in identifiers."""
+    kind, fields = native[:2]
+    other_kind, other = rendered[:2]
+    if kind != other_kind:
+        yield "document type"
+        return
+    for key in PDF_CHECK_FIELDS[kind]:
+        if fields.get(key) != other.get(key):
+            yield key
+    rows, other_rows = fields.get("transactions", []), other.get("transactions", [])
+    if len(rows) != len(other_rows):
+        yield "transaction count"
+        return
+    for index, (left, right) in enumerate(zip(rows, other_rows), 1):
+        for key in ("date", "reference", "debit", "credit", "balance"):
+            if left.get(key) != right.get(key):
+                yield f"transaction {index} {key}"
+
+
+def check_pdf_text(path, pages, native, options):
+    """Keep the text layer and hold proposals if its scan cannot corroborate it."""
+    _, _, _, issues, methods = native
+    checked = {page.number for page in pages if page.has_large_image}
+    try:
+        attempt = replace(options.ocr, retry_pdf_image=True)
+        rendered = process_pages(read_pages(path, attempt), options)
+    except (DocumentReadError, subprocess.TimeoutExpired):
+        status = "unavailable"
+        issues.append("PDF image check unavailable. Compare the text with the visible page.")
+    else:
+        differences = list(pdf_disagreements(native, rendered))
+        warnings = [issue for issue in rendered[3] if not issue.startswith(OCR_REVIEW_PREFIX)]
+        status = "conflict" if differences else "uncertain" if warnings else "agree"
+        issues.extend(f"PDF text and OCR disagree on {item}" for item in differences)
+        issues.extend(f"PDF image check: {warning}" for warning in warnings)
+        issues.extend(ocr_review_issue(number) for number in sorted(checked))
+    for method in methods:
+        if method["page"] in checked:
+            method["pdf_image_check"] = status
+    return native
+
+
 def process_file(path, options):
     suffix = path.suffix.casefold()
     if suffix == ".xml":
@@ -63,6 +115,10 @@ def process_file(path, options):
     result = process_pages(pages, options)
     kind, _, _, issues, methods = result
     retry_pdf_image = any(page.has_large_image for page in pages)
+    # A searchable PDF can pass all arithmetic checks while its hidden text
+    # disagrees with the image. Never silently substitute a second reading.
+    if retry_pdf_image and kind in PDF_CHECK_FIELDS and extraction_rank(result)[1]:
+        return check_pdf_text(path, pages, result, options)
     if not retry_pdf_image and not any(source["method"] == "tesseract-lstm" for source in methods):
         return result
 
@@ -185,7 +241,8 @@ def ocr_review_issue(page):
 
 def match_inputs(record):
     """Only routine OCR reminders permit a match pending manual review."""
-    pages = [method["page"] for method in record["methods"] if method["method"] == "tesseract-lstm"]
+    pages = [method["page"] for method in record["methods"]
+             if method["method"] == "tesseract-lstm" or method.get("pdf_image_check") == "agree"]
     allowed = {ocr_review_issue(page) for page in pages}
     if pages:
         allowed.update({OCR_FALLBACK_ISSUE, PDF_IMAGE_FALLBACK_ISSUE})
