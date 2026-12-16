@@ -55,7 +55,7 @@ class Page:
     method: str
     lines: tuple[Line, ...]
     ocr_lines: tuple[Line, ...] = ()
-    has_large_image: bool = False
+    pdf_check_reason: str | None = None
     deskew_degrees_ccw: float = 0.0
     lighting_corrected: bool = False
 
@@ -269,6 +269,49 @@ def read_ocr_page(number, image, ocr):
                 deskew_degrees_ccw=correction, lighting_corrected=lighting_corrected)
 
 
+def image_area(boxes):
+    """Area of a union of page-clipped image rectangles, counting overlaps once."""
+    # Between consecutive x coordinates the covered y intervals do not change.
+    edges = sorted({x for x0, _, x1, _ in boxes for x in (x0, x1)})
+    area = 0.0
+    for left, right in zip(edges, edges[1:]):
+        intervals = sorted((y0, y1) for x0, y0, x1, y1 in boxes if x0 <= left < x1)
+        end = -float("inf")
+        for top, bottom in intervals:
+            area += (right - left) * max(0, bottom - max(top, end))
+            end = max(end, bottom)
+    return area
+
+
+def pdf_check_reason(page):
+    """Decide when searchable text needs an independent reading of the rendered page."""
+    bounds = page.rect * page.derotation_matrix
+    threshold = bounds.get_area() / 2
+    boxes = set()
+    hidden = False
+    for kind, coordinates in page.get_bboxlog():
+        if kind not in {"fill-image", "ignore-text"}:
+            continue
+        clipped = pymupdf.Rect(coordinates) & bounds
+        if clipped.is_empty:
+            continue
+        if kind == "ignore-text":
+            hidden = True
+        elif clipped.get_area() >= threshold:
+            return "large image"
+        else:
+            boxes.add(tuple(clipped))
+            # Bound the sweep on unusually fragmented pages. Check the page
+            # conservatively instead of skipping OCR or estimating coverage.
+            if len(boxes) > 256:
+                return "many image regions"
+    if hidden:
+        return "nonprinting text"
+    if len(boxes) > 1 and image_area(boxes) >= threshold:
+        return "combined image area"
+    return None
+
+
 def read_pages(path, ocr):
     if path.suffix.casefold() in IMAGES:
         with Image.open(path) as image:
@@ -286,22 +329,13 @@ def read_pages(path, ocr):
             words = [Word(value, left, top, right, bottom)
                      for left, top, right, bottom, value, *_ in page.get_text("words")]
             enough_text = sum(len(word.value) for word in words) >= 30
-            has_large_image = False
-            if enough_text and not ocr.force_pdf:
-                # A large image can hold fields missing from an otherwise readable text layer.
-                unrotated = page.rect * page.derotation_matrix
-                half_page = unrotated.get_area() / 2
-                has_large_image = any(
-                    (pymupdf.Rect(image["bbox"]) & unrotated).get_area() >= half_page
-                    for image in page.get_image_info()
-                )
-            if ocr.force_pdf or not enough_text or (ocr.retry_pdf_image and has_large_image):
+            reason = pdf_check_reason(page) if enough_text and not ocr.force_pdf else None
+            if ocr.force_pdf or not enough_text or (ocr.retry_pdf_image and reason):
                 pixmap = page.get_pixmap(dpi=300, colorspace=pymupdf.csGRAY)
                 image = Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
                 pages.append(read_ocr_page(index, image, ocr))
             else:
-                pages.append(Page(index, "pdf-text", group_lines(words),
-                                  has_large_image=has_large_image))
+                pages.append(Page(index, "pdf-text", group_lines(words), pdf_check_reason=reason))
     return tuple(pages)
 
 

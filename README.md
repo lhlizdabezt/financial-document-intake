@@ -1,12 +1,12 @@
 # Financial Document Intake
 
-This Python tool reads invoices, supporting documents, and bank statements locally. It corrects uneven lighting and tilted scans before Tesseract's long short-term memory (LSTM) model reads the page. It compares searchable text with scanned figures, checks totals with decimal arithmetic, and proposes invoice and bank matches for review in Excel or JSON.
+This Python tool links payment receipts to invoices and bank debits for human review in Excel or JSON. It reads files locally, corrects shadows and tilted scans, and uses Tesseract's long short-term memory (LSTM) model for optical character recognition (OCR). It checks totals with decimal arithmetic and flags differences between searchable PDF text and visible figures.
 
 ![Local document review workflow](docs/document-review.svg)
 
 ## Worked example
 
-A receipt for 108,000 VND refers to invoice 12 and transfer TEST-REF-A. The invoice shows 100,000 VND before tax and 8,000 VND in value-added tax (VAT). The statement shows a debit of 108,000 VND with that transfer reference. Its second row is a credit, which the tool excludes from payment proposals.
+A receipt for 108,000 VND refers to invoice 12 and transfer TEST-REF-A. The invoice shows 100,000 VND before tax and 8,000 VND in value-added tax (VAT). The statement shows a matching debit and a separate credit, which the tool excludes from payment proposals. The sample files use Vietnamese number formatting, so `108.000` means 108,000.
 
 [Sample PDFs](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-inputs.zip) | [Excel workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.xlsx) | [JSON report](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-review.json)
 
@@ -69,9 +69,11 @@ Expand-Archive .\synthetic-clean.zip -DestinationPath .\clean
 
 The same models flagged four differences across the three files and withheld both proposals. The matching set produced two proposals for manual review. See the [conflict workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-conflict-review.xlsx) or [JSON report](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-conflict-review.json).
 
-When the text passes validation and a single image covers at least half a PDF page, the reader runs OCR on the rendered page. It compares dates, amounts, currency, identifiers, and ordered bank rows across the document. Names and transaction descriptions are outside this check. The report keeps the extracted text values. **Issues** lists discrepancies for comparison against the visible original.
+Some scanners split a page into strips. To test this layout, repeat the commands with the [conflicting strips](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-tiles.zip) and [matching strips](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-tiles-clean.zip) in fresh folders. Each strip covers one quarter of the page. Version 1.8.0 proposed two matches from the incorrect text. Version 1.9.0 flagged the four discrepancies and withheld both matches. The matching strips still produced two proposals for review.
 
-Look for **OCR comparison** in **Documents** or `pdf_image_check` in JSON. The document result appears on each checked page. Only `agree` allows proposals, subject to all other checks. A mismatch (`conflict`), uncertain OCR (`uncertain`), or an unavailable model or timeout (`unavailable`) holds proposals. Partial text layers can still fall back to OCR. The `--force-pdf-ocr` option reads only the rendered page and skips the comparison.
+For validated text, the reader checks the rendered page when image rectangles together cover at least half the page, counting overlap once. It also checks pages with nonprinting PDF text or more than 256 distinct image regions. Smaller visible overlays can escape detection. Compare the originals with **Issues** and **Documents**. The check covers dates, amounts, currency, identifiers, and ordered bank rows. It omits names and transaction descriptions.
+
+In JSON, `pdf_check_reason` explains why the reader checked a page. The document result appears as `pdf_image_check` on each checked page. Only `agree` allows proposals, subject to all other checks. A mismatch (`conflict`), uncertain OCR (`uncertain`), or an unavailable model or timeout (`unavailable`) holds proposals. Partial text layers can fall back to OCR. The `--force-pdf-ocr` option reads only the rendered page and skips the comparison.
 
 ### Check a shadow across the page
 

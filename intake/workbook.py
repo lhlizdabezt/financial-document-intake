@@ -138,6 +138,8 @@ def describe_method(method):
         label += f" (median confidence {confidence:g})"
     if check := method.get("pdf_image_check"):
         label += f" (OCR comparison: {check})"
+    if reason := method.get("pdf_check_reason"):
+        label += f" ({reason})"
     if method.get("lighting_corrected"):
         label += " (lighting corrected)"
     if angle := method.get("deskew_degrees_ccw"):

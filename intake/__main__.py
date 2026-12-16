@@ -81,7 +81,7 @@ def pdf_disagreements(native, rendered):
 def check_pdf_text(path, pages, native, options):
     """Keep the text layer and hold proposals if its scan cannot corroborate it."""
     _, _, _, issues, methods = native
-    checked = {page.number for page in pages if page.has_large_image}
+    checked = {page.number: page.pdf_check_reason for page in pages if page.pdf_check_reason}
     try:
         attempt = replace(options.ocr, retry_pdf_image=True)
         rendered = process_pages(read_pages(path, attempt), options)
@@ -98,6 +98,7 @@ def check_pdf_text(path, pages, native, options):
     for method in methods:
         if method["page"] in checked:
             method["pdf_image_check"] = status
+            method["pdf_check_reason"] = checked[method["page"]]
     return native
 
 
@@ -114,7 +115,7 @@ def process_file(path, options):
     pages = read_pages(path, options.ocr)
     result = process_pages(pages, options)
     kind, _, _, issues, methods = result
-    retry_pdf_image = any(page.has_large_image for page in pages)
+    retry_pdf_image = any(page.pdf_check_reason for page in pages)
     # A searchable PDF can pass all arithmetic checks while its hidden text
     # disagrees with the image. Never silently substitute a second reading.
     if retry_pdf_image and kind in PDF_CHECK_FIELDS and extraction_rank(result)[1]:

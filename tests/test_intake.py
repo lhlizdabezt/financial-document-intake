@@ -492,7 +492,7 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(issues, [review, "OCR page segmentation fallback used"])
 
     def test_pdf_image_retry_unavailable_preserves_native_result(self):
-        page = Page(1, "pdf-text", (Line("VAT Invoice", ()),), has_large_image=True)
+        page = Page(1, "pdf-text", (Line("VAT Invoice", ()),), pdf_check_reason="large image")
         options = SimpleNamespace(document_kind=None, number_format="vi-VN", default_currency=None,
                                   ocr=OCR(None, None, False, 90))
         with patch("intake.__main__.read_pages", side_effect=[
@@ -506,7 +506,7 @@ class IntakeTests(unittest.TestCase):
 
     def searchable_receipt(self, rendered):
         page = Page(1, "pdf-text", tuple(Line(text, ()) for text in RECEIPT_LINES),
-                    has_large_image=True)
+                    pdf_check_reason="large image")
         options = SimpleNamespace(document_kind=None, number_format="vi-VN", default_currency=None,
                                   ocr=OCR(None, None, False, 90))
         with patch("intake.__main__.read_pages", side_effect=[(page,), rendered]) as reader:
