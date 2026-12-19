@@ -58,27 +58,43 @@ PDF_CHECK_FIELDS = {
 }
 
 
-def pdf_disagreements(native, rendered):
-    """Compare parsed values without normalizing away leading zeros in identifiers."""
+def pdf_conflicts(native, rendered):
+    """Keep both readings and their independent locations for manual comparison."""
+    def difference(field, left, right, left_position=None, right_position=None):
+        return {"field": field, "text_value": left, "rendered_value": right,
+                "text_location": left_position, "rendered_location": right_position}
+
     kind, fields = native[:2]
     other_kind, other = rendered[:2]
     if kind != other_kind:
-        yield "document type"
+        yield difference("document type", kind, other_kind)
         return
+    positions = native[2] if len(native) > 2 else {}
+    other_positions = rendered[2] if len(rendered) > 2 else {}
     for key in PDF_CHECK_FIELDS[kind]:
+        # Identifiers retain leading zeros. Amounts use decimal equality.
         if fields.get(key) != other.get(key):
-            yield key
+            yield difference(key, fields.get(key), other.get(key),
+                             positions.get(key), other_positions.get(key))
     rows, other_rows = fields.get("transactions", []), other.get("transactions", [])
     if len(rows) != len(other_rows):
-        yield "transaction count"
+        # A missing row shifts later indices. Never pair rows across that gap.
+        yield difference("transaction count", len(rows), len(other_rows))
         return
     for index, (left, right) in enumerate(zip(rows, other_rows), 1):
         for key in ("date", "reference", "debit", "credit", "balance"):
             if left.get(key) != right.get(key):
-                yield f"transaction {index} {key}"
+                yield difference(f"transaction {index} {key}", left.get(key), right.get(key),
+                                 left.get("evidence"), right.get("evidence"))
 
 
-def check_pdf_text(path, pages, native, options):
+def pdf_disagreements(native, rendered):
+    """Retain the field-only comparison interface for existing callers."""
+    for item in pdf_conflicts(native, rendered):
+        yield item["field"]
+
+
+def check_pdf_text(path, pages, native, options, conflicts=None):
     """Keep the text layer and hold proposals if its scan cannot corroborate it."""
     _, _, _, issues, methods = native
     checked = {page.number: page.pdf_check_reason for page in pages if page.pdf_check_reason}
@@ -89,10 +105,12 @@ def check_pdf_text(path, pages, native, options):
         status = "unavailable"
         issues.append("PDF image check unavailable. Compare the text with the visible page.")
     else:
-        differences = list(pdf_disagreements(native, rendered))
+        differences = list(pdf_conflicts(native, rendered))
+        if conflicts is not None:
+            conflicts.extend(differences)
         warnings = [issue for issue in rendered[3] if not issue.startswith(OCR_REVIEW_PREFIX)]
         status = "conflict" if differences else "uncertain" if warnings else "agree"
-        issues.extend(f"PDF text and OCR disagree on {item}" for item in differences)
+        issues.extend(f"PDF text and OCR disagree on {item['field']}" for item in differences)
         issues.extend(f"PDF image check: {warning}" for warning in warnings)
         issues.extend(ocr_review_issue(number) for number in sorted(checked))
     for method in methods:
@@ -102,7 +120,7 @@ def check_pdf_text(path, pages, native, options):
     return native
 
 
-def process_file(path, options):
+def process_file(path, options, *, conflicts=None):
     suffix = path.suffix.casefold()
     if suffix == ".xml":
         kind, fields, evidence, issues = xml_invoice(path)
@@ -119,7 +137,7 @@ def process_file(path, options):
     # A searchable PDF can pass all arithmetic checks while its hidden text
     # disagrees with the image. Never silently substitute a second reading.
     if retry_pdf_image and kind in PDF_CHECK_FIELDS and extraction_rank(result)[1]:
-        return check_pdf_text(path, pages, result, options)
+        return check_pdf_text(path, pages, result, options, conflicts)
     if not retry_pdf_image and not any(source["method"] == "tesseract-lstm" for source in methods):
         return result
 
@@ -359,13 +377,14 @@ def build_report(source, options):
     by_identity = defaultdict(list)
     for path, label in scan_paths(source):
         digest = None
+        conflicts = []
         fields, evidence, methods = {}, {}, []
         try:
             digest = sha256(path)
             if digest in by_hash:
                 kind, issues = "duplicate_file", [f"Identical bytes to {by_hash[digest]}"]
             else:
-                kind, fields, evidence, issues, methods = process_file(path, options)
+                kind, fields, evidence, issues, methods = process_file(path, options, conflicts=conflicts)
                 if sha256(path) != digest:
                     raise DocumentReadError("File changed while being read")
                 by_hash[digest] = label
@@ -380,6 +399,8 @@ def build_report(source, options):
             fields, evidence, methods = {}, {}, []
         record = {"source": label, "sha256": digest, "kind": kind, "methods": methods,
                   "fields": fields, "evidence": evidence, "issues": list(dict.fromkeys(issues))}
+        if conflicts and kind != "error":
+            record["pdf_conflicts"] = conflicts
         if identity := invoice_identity(record):
             by_identity[identity].append(record)
         records.append(record)

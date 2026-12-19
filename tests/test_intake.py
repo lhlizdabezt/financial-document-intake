@@ -19,7 +19,8 @@ import pymupdf
 from openpyxl import Workbook, load_workbook
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
-from intake.__main__ import candidates, pdf_disagreements, process_file, process_pages, reconcile
+from intake.__main__ import (candidates, pdf_conflicts, pdf_disagreements,
+                             process_file, process_pages, reconcile)
 from intake.extract import currency_codes, parse_amount, parse_date
 from intake.readers import (DocumentReadError, Line, OCR, Page, Word, correct_lighting,
                             deskew_angle, statement_delimiter)
@@ -553,6 +554,37 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(list(pdf_disagreements(statement, ("bank_statement", {"transactions": []}))),
                          ["transaction count"])
 
+    def test_pdf_discrepancies_keep_locations_and_avoid_misaligned_bank_rows(self):
+        line = {"page": 2, "line": 11}
+        other = {"page": 2, "line": 8, "min_word_confidence": 64}
+        native = ("invoice", {"invoice_number": "0012"}, {"invoice_number": line})
+        rendered = ("invoice", {"invoice_number": "12", "series": "A"}, {"invoice_number": other})
+        first, second = pdf_conflicts(native, rendered)
+        self.assertEqual(first, {"field": "invoice_number", "text_value": "0012",
+                                 "rendered_value": "12", "text_location": line, "rendered_location": other})
+        self.assertIsNone(second["text_value"])
+        self.assertIsNone(second["text_location"])
+        bank = ("bank_statement", {"transactions": [{"reference": "A"}, {"reference": "B"}]})
+        short = ("bank_statement", {"transactions": [{"reference": "B"}]})
+        only, = pdf_conflicts(bank, short)
+        self.assertEqual((only["field"], only["text_value"], only["rendered_value"]),
+                         ("transaction count", 2, 1))
+
+    def test_conflict_workbook_keeps_untrusted_identifiers_as_plain_text(self):
+        conflict, = pdf_conflicts(("supporting_document", {"invoice_reference": "=2+1"}),
+                                  ("supporting_document", {"invoice_reference": "000003"}))
+        document = {"source": "check.pdf", "kind": "supporting_document", "fields": {},
+                    "sha256": "", "methods": [], "status": "review_needed", "issues": [],
+                    "evidence": {}, "pdf_conflicts": [conflict]}
+        with io.BytesIO() as stream:
+            save_workbook({"documents": [document], "proposed_matches": []}, stream)
+            workbook = load_workbook(stream)
+            self.addCleanup(workbook.close)
+            sheet = workbook["PDF Conflicts"]
+            self.assertEqual((sheet["C2"].value, sheet["C2"].data_type), ("=2+1", "s"))
+            self.assertEqual((sheet["E2"].value, sheet["E2"].data_type), ("000003", "s"))
+            self.assertIsNone(sheet["F2"].value)
+
     @unittest.skipUnless(shutil.which("tesseract"), "Tesseract executable unavailable")
     def test_hidden_pdf_references_that_balance_but_disagree_with_visible_scan(self):
         available = subprocess.check_output(["tesseract", "--list-langs"], encoding="utf-8").splitlines()
@@ -586,6 +618,11 @@ class IntakeTests(unittest.TestCase):
                               (statement, "transaction 1 reference")):
             self.assertEqual(record["methods"][0]["pdf_image_check"], "conflict")
             self.assertIn(f"PDF text and OCR disagree on {field}", record["issues"])
+            item = next(value for value in record["pdf_conflicts"] if value["field"] == field)
+            self.assertEqual(item["text_location"]["page"], 1)
+            self.assertEqual(item["rendered_location"]["page"], 1)
+            self.assertIn("min_word_confidence", item["rendered_location"])
+            self.assertNotEqual(item["text_value"], item["rendered_value"])
         self.assertEqual(report["proposed_matches"], [])
         with io.BytesIO() as stream:
             save_workbook(report, stream)
@@ -593,6 +630,8 @@ class IntakeTests(unittest.TestCase):
             self.addCleanup(workbook.close)
             self.assertIn("OCR comparison: conflict", workbook["Documents"]["U2"].value)
             self.assertEqual(workbook["Payment Review"]["I2"].value, "check_support")
+            self.assertEqual(workbook["PDF Conflicts"]["C2"].value, "00000017")
+            self.assertEqual(workbook["PDF Conflicts"]["E2"].value, "00000012")
 
     def test_ocr_candidates_are_separate_from_conflicting_candidates(self):
         invoice = {

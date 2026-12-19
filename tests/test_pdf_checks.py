@@ -15,7 +15,7 @@ from intake.readers import DocumentReadError, OCR, image_area, pdf_check_reason
 from intake.workbook import describe_method
 
 
-def receipt(path, *, tiles, reference="TEST-REF-X"):
+def receipt(path, *, layout, reference="TEST-REF-X"):
     """Render TEST-REF-A, with a separate searchable reference."""
     rows = [
         "Payment Receipt", "Receipt No: TEST-REC-001", "Date: 2026-11-11",
@@ -27,12 +27,15 @@ def receipt(path, *, tiles, reference="TEST-REF-X"):
             point = (36, 25 * index)
             source.insert_text(point, row, fontsize=12)
             page.insert_text(point, row.replace("TEST-REF-A", reference), fontsize=12,
-                             render_mode=0 if tiles else 3)
-        if tiles:
+                             render_mode=3 if layout == "hidden" else 0)
+        if layout == "tiles":
             # The scan sits on top of the text in four equal strips.
             width = page.rect.width / 4
             regions = [pymupdf.Rect(i * width, 0, (i + 1) * width, page.rect.height)
                        for i in range(4)]
+        elif layout == "overlay":
+            reference_box, = source.search_for("TEST-REF-A")
+            regions = [reference_box + (-1, 0, 1, 0)]
         else:
             # The scan occupies less than half a page. Its text layer is invisible.
             regions = [pymupdf.Rect(0, 0, page.rect.width, 230)]
@@ -60,14 +63,29 @@ class PdfChecks(unittest.TestCase):
         with pymupdf.open() as doc:
             page = doc.new_page(width=200, height=100)
             page.set_rotation(90)
-            page.insert_text((10, 25), "An ordinary searchable PDF receipt")
             pixels = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, 2, 2), 0)
             pixels.clear_with(255)
             for x0, x1 in [(-30, 45), (10, 85), (10, 85)]:
                 page.insert_image((x0, 0, x1, 100), pixmap=pixels, keep_proportion=False)
+            page.insert_text((10, 25), "An ordinary searchable PDF receipt")
             self.assertIsNone(pdf_check_reason(page))
             page.insert_image((85, 0, 100, 100), pixmap=pixels, keep_proportion=False)
             self.assertEqual(pdf_check_reason(page), "combined image area")
+
+    def test_small_foreground_images_are_checked_only_when_they_cross_text(self):
+        for mode in (0, 1):
+            with self.subTest(mode=mode), pymupdf.open() as doc:
+                page = doc.new_page()
+                page.set_rotation(90)
+                pixels = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, 2, 2), 0)
+                pixels.clear_with(255)
+                patch_box = (39, 28, 46, 42)
+                page.insert_image(patch_box, pixmap=pixels, keep_proportion=False)
+                page.insert_text((40, 40), "00000017", render_mode=mode)
+                page.insert_image((12, 12, 27, 27), pixmap=pixels)
+                self.assertIsNone(pdf_check_reason(page))
+                page.insert_image(patch_box, pixmap=pixels, keep_proportion=False)
+                self.assertEqual(pdf_check_reason(page), "image over text")
 
     def test_fragmented_page_always_gets_checked(self):
         page = SimpleNamespace(rect=pymupdf.Rect(0, 0, 600, 100),
@@ -83,9 +101,10 @@ class PdfChecks(unittest.TestCase):
                 "evidence": evidence, "methods": methods, "issues": issues}
 
     def test_unavailable_ocr_holds_candidates_with_the_reason_for_review(self):
-        for tiles, reason in ((True, "combined image area"), (False, "nonprinting text")):
-            with self.subTest(tiles=tiles):
-                receipt(self.path, tiles=tiles)
+        for layout, reason in (("tiles", "combined image area"), ("hidden", "nonprinting text"),
+                               ("overlay", "image over text")):
+            with self.subTest(layout=layout):
+                receipt(self.path, layout=layout)
                 with patch("intake.readers.read_ocr_page", side_effect=DocumentReadError("No OCR")):
                     record = self.read_receipt()
                 method = record["methods"][0]
@@ -95,17 +114,19 @@ class PdfChecks(unittest.TestCase):
                 self.assertEqual(reconcile([record])[1][0]["debit_status"], "check_support")
 
     @unittest.skipUnless(shutil.which("tesseract"), "Tesseract executable unavailable")
-    def test_rendered_transfer_reference_checked_for_both_layouts(self):
+    def test_rendered_transfer_reference_checked_for_each_layout(self):
         langs = subprocess.check_output(["tesseract", "--list-langs"], encoding="utf-8").splitlines()
         if not {"eng", "vie"}.intersection(langs):
             self.skipTest("Tesseract needs eng or vie trained data")
-        for tiles in (True, False):
-            with self.subTest(tiles=tiles):
-                receipt(self.path, tiles=tiles)
+        for layout in ("tiles", "hidden", "overlay"):
+            with self.subTest(layout=layout):
+                receipt(self.path, layout=layout)
                 record = self.read_receipt()
                 self.assertEqual(record["methods"][0]["pdf_image_check"], "conflict")
                 self.assertEqual(record["fields"]["transfer_reference"], "TEST-REF-X")
                 self.assertIn("PDF text and OCR disagree on transfer_reference", record["issues"])
                 self.assertEqual(reconcile([record])[1][0]["debit_status"], "check_support")
-        receipt(self.path, tiles=True, reference="TEST-REF-A")
-        self.assertEqual(self.read_receipt()["methods"][0]["pdf_image_check"], "agree")
+        for layout in ("tiles", "overlay"):
+            with self.subTest(layout=layout, matching=True):
+                receipt(self.path, layout=layout, reference="TEST-REF-A")
+                self.assertEqual(self.read_receipt()["methods"][0]["pdf_image_check"], "agree")

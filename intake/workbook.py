@@ -56,6 +56,21 @@ def payment_sheet(workbook, report):
                        debit.get("source"), locator(debit)))
 
 
+def pdf_conflict_sheet(workbook, report):
+    """Show both readings without promoting either to a corrected value."""
+    sheet = None
+    for record in report["documents"]:
+        for item in record.get("pdf_conflicts", []):
+            if sheet is None:
+                sheet = workbook.create_sheet("PDF Conflicts")
+                append(sheet, ("Source", "Field", "PDF Text", "Text Location", "Rendered Reading",
+                               "Rendered Location", "Minimum OCR Word Score"))
+            position = item["rendered_location"] or {}
+            append(sheet, (record["source"], item["field"], item["text_value"],
+                           locator(item["text_location"] or {}), item["rendered_value"],
+                           locator(position), position.get("min_word_confidence")))
+
+
 def save_workbook(report, stream):
     workbook = Workbook()
     documents = workbook.active
@@ -109,6 +124,7 @@ def save_workbook(report, stream):
             append(matches, (proposal["source"], proposal["matched_by"], proposal["status"], source, evidence))
 
     payment_sheet(workbook, report)
+    pdf_conflict_sheet(workbook, report)
     for sheet in workbook.worksheets:
         sheet.freeze_panes = "B2"
         sheet.auto_filter.ref = sheet.dimensions

@@ -288,8 +288,16 @@ def pdf_check_reason(page):
     bounds = page.rect * page.derotation_matrix
     threshold = bounds.get_area() / 2
     boxes = set()
-    hidden = False
-    for kind, coordinates in page.get_bboxlog():
+    hidden = covered = False
+    # Walk backward through paint order. Only later images can obscure text.
+    # The set holds at most 256 distinct foreground rectangles, even on pages
+    # with thousands of rows. A touching edge alone does not cover a glyph.
+    for kind, coordinates in reversed(page.get_bboxlog()):
+        if kind in {"fill-text", "stroke-text"} and boxes and not covered:
+            left, top, right, bottom = coordinates
+            covered = any(left < x1 and right > x0 and top < y1 and bottom > y0
+                          for x0, y0, x1, y1 in boxes)
+            continue
         if kind not in {"fill-image", "ignore-text"}:
             continue
         clipped = pymupdf.Rect(coordinates) & bounds
@@ -309,6 +317,8 @@ def pdf_check_reason(page):
         return "nonprinting text"
     if len(boxes) > 1 and image_area(boxes) >= threshold:
         return "combined image area"
+    if covered:
+        return "image over text"
     return None
 
 
