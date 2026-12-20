@@ -17,6 +17,8 @@ from intake.workbook import describe_method
 
 def receipt(path, *, layout, reference="TEST-REF-X"):
     """Render TEST-REF-A, with a separate searchable reference."""
+    if layout == "filled":
+        reference = "TEST-REF-AX"
     rows = [
         "Payment Receipt", "Receipt No: TEST-REC-001", "Date: 2026-11-11",
         "Invoice Reference: 12", "Transfer Reference: TEST-REF-A", "Amount Paid: 108.000 VND",
@@ -33,6 +35,11 @@ def receipt(path, *, layout, reference="TEST-REF-X"):
             width = page.rect.width / 4
             regions = [pymupdf.Rect(i * width, 0, (i + 1) * width, page.rect.height)
                        for i in range(4)]
+        elif layout == "filled":
+            # Conceal the trailing X, leaving TEST-REF-A on the visible page.
+            suffix, = page.search_for("X")
+            page.draw_rect(suffix, color=None, fill=(1, 1, 1))
+            regions = []
         elif layout == "overlay":
             reference_box, = source.search_for("TEST-REF-A")
             regions = [reference_box + (-1, 0, 1, 0)]
@@ -94,6 +101,31 @@ class PdfChecks(unittest.TestCase):
                                                     for x in range(257)])
         self.assertEqual(pdf_check_reason(page), "many image regions")
 
+    def test_fill_check_skips_backgrounds_thin_rules_and_adjacent_boxes(self):
+        for mode in (0, 1):
+            with self.subTest(mode=mode), pymupdf.open() as doc:
+                page = doc.new_page()
+                page.set_rotation(90)
+                page.draw_rect(page.rect, color=None, fill=(1, 1, 1))
+                page.insert_text((40, 40), "00000017", render_mode=mode)
+                box, = page.search_for("7")
+                right = box.x1
+                for area in ((40, 35, 120, 36), (right, 20, right + 12, 60), (0, 0, 20, 20)):
+                    page.draw_rect(area, color=None, fill=(1, 1, 1))
+                self.assertIsNone(pdf_check_reason(page))
+                page.draw_rect(box, color=None, fill=(1, 1, 1))
+                self.assertEqual(pdf_check_reason(page), "filled shape over text")
+
+    def test_many_fills_trigger_a_check_only_if_they_follow_text(self):
+        fills = [("fill-path", (x, 0, x + 3, 3)) for x in range(257)]
+        word = ("fill-text", (50, 10, 100, 22))
+        page = SimpleNamespace(rect=pymupdf.Rect(0, 0, 600, 100),
+                               derotation_matrix=pymupdf.Matrix(1, 1),
+                               get_bboxlog=lambda: [*fills, word])
+        self.assertIsNone(pdf_check_reason(page))
+        page.get_bboxlog = lambda: [word, *fills]
+        self.assertEqual(pdf_check_reason(page), "many filled shapes over page content")
+
     def read_receipt(self):
         kind, fields, evidence, issues, methods = process_file(self.path, self.options)
         self.assertEqual(kind, "supporting_document")
@@ -102,7 +134,7 @@ class PdfChecks(unittest.TestCase):
 
     def test_unavailable_ocr_holds_candidates_with_the_reason_for_review(self):
         for layout, reason in (("tiles", "combined image area"), ("hidden", "nonprinting text"),
-                               ("overlay", "image over text")):
+                               ("overlay", "image over text"), ("filled", "filled shape over text")):
             with self.subTest(layout=layout):
                 receipt(self.path, layout=layout)
                 with patch("intake.readers.read_ocr_page", side_effect=DocumentReadError("No OCR")):
@@ -118,12 +150,13 @@ class PdfChecks(unittest.TestCase):
         langs = subprocess.check_output(["tesseract", "--list-langs"], encoding="utf-8").splitlines()
         if not {"eng", "vie"}.intersection(langs):
             self.skipTest("Tesseract needs eng or vie trained data")
-        for layout in ("tiles", "hidden", "overlay"):
+        for layout in ("tiles", "hidden", "overlay", "filled"):
             with self.subTest(layout=layout):
                 receipt(self.path, layout=layout)
                 record = self.read_receipt()
                 self.assertEqual(record["methods"][0]["pdf_image_check"], "conflict")
-                self.assertEqual(record["fields"]["transfer_reference"], "TEST-REF-X")
+                expected = "TEST-REF-AX" if layout == "filled" else "TEST-REF-X"
+                self.assertEqual(record["fields"]["transfer_reference"], expected)
                 self.assertIn("PDF text and OCR disagree on transfer_reference", record["issues"])
                 self.assertEqual(reconcile([record])[1][0]["debit_status"], "check_support")
         for layout in ("tiles", "overlay"):

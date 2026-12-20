@@ -1,6 +1,6 @@
 # Financial Document Intake
 
-This Python tool compares invoices, payment receipts, and bank statements locally. Tesseract’s long short-term memory (LSTM) model reads scanned pages through optical character recognition (OCR). Python checks totals with decimal arithmetic and proposes payment matches for review in Excel or JSON.
+Compare invoices and supporting documents with bank debits on your computer. Tesseract’s long short-term memory (LSTM) model reads scanned pages through optical character recognition (OCR). Python checks totals and balances with decimal arithmetic. You review each proposed match in Excel or JSON. The tool leaves the source files unchanged.
 
 ![Local document review workflow](docs/document-review.svg)
 
@@ -39,11 +39,11 @@ A receipt for 108,000 VND refers to invoice 12 and transfer TEST-REF-A. The invo
    tesseract --tessdata-dir .\tessdata --list-langs
    ~~~
 
-3. Save the sample ZIP in the repository folder. Extract the three fictional PDFs and create a workbook. Each PDF contains a partial text layer, so the reader retries extraction from the page image.
+3. Save the sample ZIP in the repository folder. Extract the three fictional PDFs and create both reports in one pass. Each PDF contains a partial text layer, so the reader retries extraction from the page image.
 
    ~~~powershell
    Expand-Archive .\synthetic-inputs.zip -DestinationPath .\input
-   .\.venv\Scripts\python.exe -m intake .\input --output .\output\review.xlsx --tessdata-dir .\tessdata
+   .\.venv\Scripts\python.exe -m intake .\input --output .\output\review.xlsx --both --tessdata-dir .\tessdata
    ~~~
 
 4. Open **Issues** and compare flagged values with the source pages. In **Field Evidence** and **Bank Transactions**, sort **Minimum OCR Word Score** in ascending order. Then open **Payment Review** to compare the invoice and debit references. **Proposed Matches** lists individual candidates and their locations.
@@ -52,43 +52,25 @@ The example produced 15 field locations, two transactions, and two proposals mar
 
 ## When a visible number differs from the PDF text
 
-A small image can cover an invoice number without changing the searchable text. In this [three-file example](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-overlay.zip), the invoice, receipt, and statement balance. A text search links all three to the wrong references.
+A white rectangle hides the last digit of invoice `000000127` in this [fictional batch](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-filled.zip). The page shows `00000012`. The receipt and statement also contain hidden characters. All three documents balance, yet a search would link the wrong references.
 
-| Field | Searchable text | Local OCR |
-| --- | --- | --- |
-| Invoice number | `00000017` | `00000012` |
-| Invoice reference on receipt | `17` | `12` |
-| Transfer reference on receipt | `TEST-REF-X` | `TEST-REF-A` |
-| First debit reference | `TEST-REF-X` | `TEST-REF-A` |
+The reader checks selected PDF pages against a local OCR reading. It flagged four differences in this example and withheld both proposed matches. Open **PDF Conflicts** in the [example workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-filled-review.xlsx) to see each reading and its location. [Repeat the test with a matching control](docs/scan-checks.md#check-a-filled-shape-over-a-reference).
 
-Download the example above and the [matching control](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-overlay-clean.zip). Each pair of pages renders identically at 300 dpi. Only the underlying references differ.
+The reader checks for nonprinting text, large or fragmented scans, and images or filled shapes drawn over text. In JSON, `pdf_check_reason` identifies the trigger and `pdf_image_check` records the result. A disagreement, uncertain OCR, or missing model blocks proposals for that document. The `--force-pdf-ocr` option reads the rendered page alone and skips the comparison.
 
-~~~powershell
-Expand-Archive .\synthetic-overlay.zip -DestinationPath .\overlay
-Expand-Archive .\synthetic-overlay-clean.zip -DestinationPath .\control
-.\.venv\Scripts\python.exe -m intake .\overlay --output .\output\overlay.xlsx --tessdata-dir .\tessdata
-.\.venv\Scripts\python.exe -m intake .\control --output .\output\control.xlsx --tessdata-dir .\tessdata
-~~~
-
-On the conflicting set, version 1.9.0 proposed two matches. Version 1.10.0 flagged the four differences above and withheld both proposals. On the control set, version 1.10.0 proposed both matches for OCR review. The images covered less than 0.5% of each page. This comparison used the same setup as the worked example.
-
-Open **PDF Conflicts** in the [sample workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-overlay-review.xlsx) or `pdf_conflicts` in the [JSON report](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-overlay-review.json). The sheet and JSON list appear only when values differ. They show both readings, with page and line numbers when available. Blank values indicate missing readings. The original extracted fields stay intact.
-
-For a PDF with mixed page types, pages outside the check retain their searchable text in both readings. If transaction counts differ, the tool reports both counts and skips row comparisons because the remaining rows may no longer align. Check each discrepancy against the source before accepting a payment link.
-
-The tool checks searchable PDFs when an image overlaps previously drawn text, image regions cover at least half a page, the page has more than 256 distinct image regions, or it contains nonprinting text. The check uses bounding rectangles, so a transparent logo can trigger an extra read. Vector shapes can escape detection. The comparison covers dates, amounts, currencies, identifiers, and ordered bank rows. Names and descriptions are outside its scope.
-
-The JSON field `pdf_check_reason` identifies the page condition. The document result appears as `pdf_image_check` on checked pages. Only `agree` allows proposals, subject to the other checks. A conflict, uncertain OCR, or unavailable model holds proposals. Use `--force-pdf-ocr` to read the visible page alone and skip the comparison.
-
-For more examples, see [full-page scans, tiled pages, shadows, and skew](docs/scan-checks.md).
+Checks cover dates, amounts, currencies, identifiers, and bank rows in order. If the row counts differ, the report shows both counts and skips individual row comparisons. Names and descriptions are outside the comparison. Some marks escape detection. Always check the original before accepting a match.
 
 ## Process another batch
 
-Use one logical document per file, including multi-page PDFs or TIFFs. Put related files in the same directory. Keep source files and reports private, outside the repository. Choose a new report name each time on a filesystem that supports hard links, such as NTFS. The reader scans subfolders and leaves existing reports in place.
+Use one logical document per file, including multi-page PDFs or TIFFs. Put related files in the same directory. Keep source files and reports private, outside the repository. Save reports outside the input folder so that future runs skip prior workbooks. Choose a new report name each time on a filesystem that supports hard links, such as NTFS. The reader scans subfolders and leaves existing reports in place.
 
 ~~~powershell
-.\.venv\Scripts\python.exe -m intake "C:\private\batch" --output "C:\private\review\batch.json" --tessdata-dir .\tessdata
+.\.venv\Scripts\python.exe -m intake "C:\private\batch" --output "C:\private\review\batch.json" --both --progress-every 25 --tessdata-dir .\tessdata
 ~~~
+
+The command creates `batch.json` and `batch.xlsx` from the same extraction. It prints a count every 25 files without listing names or amounts. Omit `--progress-every` for a final summary only. Omit `--both` to write just the named report.
+
+If either name exists, the command stops before processing. If the second write fails, the first report remains available. Check the exit code and use a new name before retrying.
 
 | Input | Expected structure | What the reader checks |
 | --- | --- | --- |
@@ -132,4 +114,4 @@ All proposals require human review. Check partial payments, combined payments, r
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ~~~
 
-Tests use fictional XML, PDF, image, CSV, and Excel inputs. They cover small images over printed references, conflicting PDF text layers, shadows, tilted scans, two-column forms, missing labels, conflicting currencies, duplicate records, ambiguous matches, and spreadsheet round-tripping. OCR tests require Tesseract and an installed English or Vietnamese model. Set `$env:TESSDATA_PREFIX = (Resolve-Path .\tessdata).Path` in the test shell to use the pinned models. The model setup tests use in-memory responses.
+Tests use fictional XML, PDF, image, CSV, and Excel inputs. They cover paired exports, file conflicts, filled shapes and small images over printed references, conflicting PDF text layers, shadows, tilted scans, two-column forms, missing labels, conflicting currencies, duplicate records, ambiguous matches, and spreadsheet round-tripping. OCR tests require Tesseract and an installed English or Vietnamese model. Set `$env:TESSDATA_PREFIX = (Resolve-Path .\tessdata).Path` in the test shell to use the pinned models. The model setup tests use in-memory responses.

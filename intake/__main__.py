@@ -375,6 +375,7 @@ def build_report(source, options):
     records = []
     by_hash = {}
     by_identity = defaultdict(list)
+    progress_every = getattr(options, "progress_every", 0)
     for path, label in scan_paths(source):
         digest = None
         conflicts = []
@@ -404,6 +405,8 @@ def build_report(source, options):
         if identity := invoice_identity(record):
             by_identity[identity].append(record)
         records.append(record)
+        if progress_every and len(records) % progress_every == 0:
+            print(f"Processed {len(records)} files.", file=sys.stderr, flush=True)
 
     for copies in by_identity.values():
         if len(copies) > 1:
@@ -448,6 +451,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Document or folder to scan recursively")
     parser.add_argument("--output", type=Path, required=True, help="New private .json or .xlsx report")
+    parser.add_argument("--both", action="store_true",
+                        help="Write JSON and Excel from one pass, using the same base name")
+    parser.add_argument("--progress-every", type=int, default=0, metavar="N",
+                        help="Print a count every N files without names or values (0 disables)")
     parser.add_argument("--number-format", choices=("vi-VN", "en-US"), default="vi-VN")
     parser.add_argument("--default-currency", choices=sorted(CURRENCY_CODES))
     parser.add_argument("--document-kind", choices=("invoice", "supporting_document", "bank_statement"),
@@ -465,13 +472,19 @@ def main(argv=None):
     parser.add_argument("--min-ocr-score", type=int, default=DEFAULT_MIN_OCR_SCORE,
                         help="Flag extracted lines below this Tesseract score (0 to 100, default %(default)s)")
     options = parser.parse_args(argv)
-    source, output = options.source.resolve(), options.output.resolve()
+    source, output = options.source.resolve(), options.output.absolute()
     if not source.exists():
         parser.error("Source path does not exist")
     if output.suffix.casefold() not in {".json", ".xlsx"}:
         parser.error("Output must be a .json or .xlsx file")
-    if output.exists():
+    outputs = [output]
+    if options.both:
+        other = ".json" if output.suffix.casefold() == ".xlsx" else ".xlsx"
+        outputs.append(output.with_suffix(other))
+    if any(path.exists() or path.is_symlink() for path in outputs):
         parser.error("Output already exists. Choose a new file name.")
+    if options.progress_every < 0:
+        parser.error("Progress interval must be zero or greater")
     if options.ocr_timeout <= 0:
         parser.error("OCR timeout must be greater than zero")
     if not 0 <= options.min_ocr_score <= 100:
@@ -484,14 +497,19 @@ def main(argv=None):
     records = report["documents"]
     if not records:
         parser.error("No supported documents found")
-    try:
-        save_report(report, output)
-    except OSError as error:
-        print(f"Could not save report ({type(error).__name__})", file=sys.stderr)
-        return 1
+    for index, path in enumerate(outputs):
+        try:
+            save_report(report, path)
+        except OSError as error:
+            # An earlier report is complete and may already be open. Retain
+            # it if the companion file could not be created.
+            kept = " The first report was saved." if index else ""
+            print(f"Could not save {path.suffix} report ({type(error).__name__}).{kept}", file=sys.stderr)
+            return 1
     flagged = sum(record["status"] == "review_needed" for record in records)
     errors = sum(record["kind"] == "error" for record in records)
-    print(f"Report saved: {len(records)} documents, {flagged} flagged, {errors} unreadable.")
+    message = "Both reports saved" if options.both else "Report saved"
+    print(f"{message}: {len(records)} documents, {flagged} flagged, {errors} unreadable.")
     return 2 if errors else 0
 
 

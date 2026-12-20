@@ -288,23 +288,37 @@ def pdf_check_reason(page):
     bounds = page.rect * page.derotation_matrix
     threshold = bounds.get_area() / 2
     boxes = set()
+    fills = set()
+    fill_reason = None
     hidden = covered = False
-    # Walk backward through paint order. Only later images can obscure text.
-    # The set holds at most 256 distinct foreground rectangles, even on pages
-    # with thousands of rows. A touching edge alone does not cover a glyph.
+    # Walk backward through paint order. A background drawn before its text
+    # cannot obscure it. Bound both sets on pages with thousands of elements.
     for kind, coordinates in reversed(page.get_bboxlog()):
-        if kind in {"fill-text", "stroke-text"} and boxes and not covered:
+        if kind in {"fill-text", "stroke-text"}:
             left, top, right, bottom = coordinates
-            covered = any(left < x1 and right > x0 and top < y1 and bottom > y0
-                          for x0, y0, x1, y1 in boxes)
+            if boxes and not covered:
+                covered = any(left < x1 and right > x0 and top < y1 and bottom > y0
+                              for x0, y0, x1, y1 in boxes)
+            if fills and not fill_reason:
+                # Skip thin rules and slight contact with padded text bounds.
+                # Require a 2 pt horizontal overlap and half the text height.
+                if len(fills) > 256:
+                    fill_reason = "many filled shapes over page content"
+                elif any(min(right, x1) - max(left, x0) >= 2
+                         and min(bottom, y1) - max(top, y0) >= (bottom - top) / 2
+                         for x0, y0, x1, y1 in fills):
+                    fill_reason = "filled shape over text"
             continue
-        if kind not in {"fill-image", "ignore-text"}:
+        if kind not in {"fill-image", "fill-path", "ignore-text"}:
             continue
         clipped = pymupdf.Rect(coordinates) & bounds
         if clipped.is_empty:
             continue
         if kind == "ignore-text":
             hidden = True
+        elif kind == "fill-path":
+            if not fill_reason and len(fills) <= 256 and clipped.width >= 2 and clipped.height >= 2:
+                fills.add(tuple(clipped))
         elif clipped.get_area() >= threshold:
             return "large image"
         else:
@@ -319,7 +333,7 @@ def pdf_check_reason(page):
         return "combined image area"
     if covered:
         return "image over text"
-    return None
+    return fill_reason
 
 
 def read_pages(path, ocr):

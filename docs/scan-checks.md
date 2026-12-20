@@ -2,6 +2,54 @@
 
 Follow the [Windows setup instructions](../README.md#run-the-example-on-windows) first. Run all commands from the repository root. The tests below used Tesseract 5.5.3 with pinned Vietnamese and English models. They use fictional data and do not measure accuracy on business records.
 
+## Check a filled shape over a reference
+
+A PDF can contain a white rectangle drawn over the final character in a reference. Copying the text can recover that hidden character. Compare the [covered references](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-filled.zip) with the [control files](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-filled-clean.zip). Each pair of fictional pages renders identically at 300 dpi.
+
+~~~powershell
+Expand-Archive .\synthetic-filled.zip -DestinationPath .\filled
+Expand-Archive .\synthetic-filled-clean.zip -DestinationPath .\filled-clean
+.\.venv\Scripts\python.exe -m intake .\filled --output .\output\filled.xlsx --both --tessdata-dir .\tessdata
+.\.venv\Scripts\python.exe -m intake .\filled-clean --output .\output\filled-clean.xlsx --both --tessdata-dir .\tessdata
+~~~
+
+| Source field | Searchable text under the shape | Visible value and OCR reading |
+| --- | --- | --- |
+| Invoice number | `000000127` | `00000012` |
+| Invoice reference on receipt | `127` | `12` |
+| Transfer reference on receipt | `TEST-REF-AX` | `TEST-REF-A` |
+| First debit reference | `TEST-REF-AX` | `TEST-REF-A` |
+
+Version 1.10.0 proposed two matches using the covered characters. Version 1.11.0 reported all four discrepancies and withheld both proposals. Both versions proposed the same two matches for manual review on the control files. See **PDF Conflicts** in the [workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-filled-review.xlsx) or `pdf_conflicts` in the [JSON report](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-filled-review.json).
+
+The reader checks the order in which the PDF draws text and shapes. A filled path must have a bounding box at least 2 points wide and 2 points high after clipping to the page. The box must overlap at least 2 points horizontally and half the text height vertically. If more than 256 distinct qualifying boxes follow a text element, the reader requests OCR without checking individual overlaps.
+
+Bounding boxes can include unpainted space. Transparent elements and complex shapes can trigger unnecessary checks. Thin marks, strokes, and smaller overlaps can escape this test. Compare important fields with the original document.
+
+## Check a small image over a reference
+
+A small image can cover an invoice number without changing the searchable text. In this [three-file example](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-overlay.zip), the invoice, receipt, and statement balance. A text search links all three to the wrong references.
+
+| Field | Searchable text | Local OCR |
+| --- | --- | --- |
+| Invoice number | `00000017` | `00000012` |
+| Invoice reference on receipt | `17` | `12` |
+| Transfer reference on receipt | `TEST-REF-X` | `TEST-REF-A` |
+| First debit reference | `TEST-REF-X` | `TEST-REF-A` |
+
+Download the example above and the [matching control](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-overlay-clean.zip). Each pair of pages renders identically at 300 dpi. Only the underlying references differ.
+
+~~~powershell
+Expand-Archive .\synthetic-overlay.zip -DestinationPath .\overlay
+Expand-Archive .\synthetic-overlay-clean.zip -DestinationPath .\control
+.\.venv\Scripts\python.exe -m intake .\overlay --output .\output\overlay.xlsx --tessdata-dir .\tessdata
+.\.venv\Scripts\python.exe -m intake .\control --output .\output\control.xlsx --tessdata-dir .\tessdata
+~~~
+
+On the conflicting set, version 1.9.0 proposed two matches. Version 1.10.0 flagged the four differences above and withheld both proposals. On the control set, version 1.10.0 proposed both matches for OCR review. The images covered less than 0.5% of each page. This comparison used the same setup as the worked example.
+
+Open **PDF Conflicts** in the [sample workbook](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-overlay-review.xlsx) or `pdf_conflicts` in the [JSON report](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-overlay-review.json). The sheet and JSON list appear only when values differ. They show both readings, with page and line numbers when available. Blank values indicate missing readings. The original extracted fields stay intact.
+
 ## Check a searchable PDF against its scan
 
 An invoice can balance even when the searchable text contains the wrong invoice number. Download the [conflicting PDFs](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-conflict.zip) and [matching PDFs](https://github.com/lhlizdabezt/financial-document-intake/releases/latest/download/synthetic-clean.zip). Both sets show the same three fictional pages. Only the searchable text differs.
